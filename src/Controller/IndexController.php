@@ -85,6 +85,7 @@ class IndexController extends AbstractActionController
         $reportedExhibitCount = null;
         $equivalentMediaCandidates=[]; $equivalentMediaAttachmentIndex=null; $equivalentMediaRemoteFileId=null; $equivalentMediaRemoteItemId=null;
         $equivalentMediaChoices=[];
+        $excludedEmptyPages=[];
         try {
             if (!preg_match('~^https://([a-z0-9][a-z0-9-]*\.omeka\.net)/?$~iD', $source, $m)) {
                 throw new \RuntimeException('Enter an HTTPS Omeka.net site root (no path or API key).');
@@ -120,12 +121,15 @@ class IndexController extends AbstractActionController
                 $equivalentMediaChoices=$mode==='batch-create'
                     ? $this->params()->fromPost('equivalent_media_choices',[])
                     : $this->params()->fromQuery('equivalent_media_choices',[]);
+                $excludedEmptyPages=$mode==='batch-create'
+                    ? $this->params()->fromPost('exclude_empty_pages',[])
+                    : $this->params()->fromQuery('exclude_empty_pages',[]);
                 foreach ($this->api->search('sites')->getContent() as $site) if (!$site->isPublic()) $sites[]=$site;
                 if ($siteId) {
                     $site=$this->api->read('sites',$siteId)->getContent();
                     if ($site->isPublic()) throw new \RuntimeException('Only private sites allowed.');
                     if ($mode==='batch-create' && (!$this->getRequest()->isPost() || !hash_equals($token,(string)$this->params()->fromPost('token','')) || $this->params()->fromPost('confirm')!=='yes')) throw new \RuntimeException('Invalid confirmation.');
-                    $batch=$this->batchPlan($host,$path,$source,$siteId,$equivalentMediaChoices);
+                    $batch=$this->batchPlan($host,$path,$source,$siteId,$equivalentMediaChoices,$excludedEmptyPages);
                     if ($mode==='batch-create') {
                         self::assertBatchReady($batch,(string)$this->params()->fromPost('fingerprint',''));
                         if ($batch['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed and map or static map fallback before creating pages.');
@@ -133,6 +137,7 @@ class IndexController extends AbstractActionController
                         if ($batch['requires_equivalent_media_review'] && $this->params()->fromPost('review_equivalent_media')!=='yes') throw new \RuntimeException('Explicitly confirm every checksum-verified equivalent media selection before creating pages.');
                         unset($session->token);
                         foreach ($batch['rows'] as $row) {
+                            if (!empty($row['excluded_empty_page'])) continue;
                             $p=$row['plan'];
                             if ($this->db->fetchOne('SELECT id FROM site_page WHERE site_id=? AND slug=?',[$siteId,$p['slug']])) throw new \RuntimeException('Page conflict during creation.');
                             $page=$this->api->create('site_pages',['o:site'=>['o:id'=>$siteId],'o:title'=>$row['title'],'o:slug'=>$p['slug'],'o:layout'=>'grid','o:layout_data'=>$p['layout_data'],'o:block'=>$p['blocks']])->getContent();
@@ -367,9 +372,10 @@ class IndexController extends AbstractActionController
         }
         throw new \RuntimeException('Existing exhibition links conflict with proposed hierarchy. Review navigation manually; nothing changed.');
     }
-    private function batchPlan($host,$path,$source,$siteId,$equivalentMediaChoices=[])
+    private function batchPlan($host,$path,$source,$siteId,$equivalentMediaChoices=[],$excludedEmptyPages=[])
     {
         if (!is_array($equivalentMediaChoices)) throw new \RuntimeException('Equivalent media selections are invalid; run preflight again.');
+        if (!is_array($excludedEmptyPages)) throw new \RuntimeException('Empty-page exclusions are invalid; run preflight again.');
         $choiceKeys=[];
         foreach ($equivalentMediaChoices as $choiceKey=>$choices) {
             if (!is_string($choiceKey) || !preg_match('~^[a-f0-9]{64}$~D',$choiceKey) || !is_array($choices)) {
@@ -444,6 +450,17 @@ class IndexController extends AbstractActionController
                     if (!$landingHasText && $landingEmbeds && !count(array_filter($landingEmbeds,fn($embed)=>$embed['valid']))) throw new \RuntimeException('No importable substantive content remains; unsupported or empty source content cannot create a title-only page.');
                 } else $plan=$this->plan($preview,$equivalentMediaChoices[$choiceKey]??[]);
                 $requiresEmbedReview=$requiresEmbedReview || !empty($plan['requires_embed_review']);
+                $excludedEmpty=!empty($plan['requires_empty_page_review']) && (($excludedEmptyPages[$choiceKey]??'')==='yes');
+                if ($excludedEmpty) {
+                    $row['excluded_empty_page']=true;
+                    $row['title']=$preview['title'] ?? $row['title'];
+                    $row['plan']=null;
+                    $row['diagnostic_blocks']=[];
+                    $row['media_resolutions']=[];
+                    $row['map_resolutions']=$plan['map_resolutions']??[];
+                    $rows[]=$row;
+                    continue;
+                }
                 $requiresEmptyPageReview=$requiresEmptyPageReview || !empty($plan['requires_empty_page_review']);
                 $plan['slug']='eei-'.substr(strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',str_replace('/','-',substr($p,strlen('/exhibits/show/'))))),0,80).'-'.substr(hash('sha256',$source.$p),0,10);
                 if (isset($slugs[$plan['slug']]) || $this->db->fetchOne('SELECT id FROM site_page WHERE site_id=? AND slug=?',[$siteId,$plan['slug']])) throw new \RuntimeException('Destination slug already exists.');
@@ -470,6 +487,13 @@ class IndexController extends AbstractActionController
         foreach (array_keys($choiceKeys) as $choiceKey) {
             if (!array_filter($rows,fn($row)=>$row['choice_key']===$choiceKey)) {
                 throw new \RuntimeException('Equivalent media selection does not belong to a discovered page; run preflight again.');
+            }
+        }
+        foreach (array_keys($excludedEmptyPages) as $choiceKey) {
+            if (!is_string($choiceKey) || !preg_match('~^[a-f0-9]{64}$~D',$choiceKey)
+                || ($excludedEmptyPages[$choiceKey]??'')!=='yes'
+                || !array_filter($rows,fn($row)=>$row['choice_key']===$choiceKey && !empty($row['excluded_empty_page']))) {
+                throw new \RuntimeException('Empty-page exclusion is invalid or does not belong to a genuinely empty page.');
             }
         }
         $fingerprintRows=$rows;
@@ -516,15 +540,26 @@ class IndexController extends AbstractActionController
         $title = trim($xp->query('//h1')->item(0)?->textContent ?? $doc->title ?? '');
         $blocks = $xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")]',$root);
         $emptySource=$selector==='//*[@id="exhibit-blocks"]' && $blocks->length===0;
+        if (!$emptySource && $selector==='//*[@id="exhibit-blocks"]' && $blocks->length===1) {
+            $onlyBlock=$blocks->item(0);
+            $substantive=$xp->query('.//text()[normalize-space(.)!=""]',$onlyBlock);
+            $media=$xp->query('.//img | .//iframe | .//object | .//embed | .//video | .//audio | .//canvas | .//svg',$onlyBlock);
+            $links=$xp->query('.//a[@href]',$onlyBlock);
+            if ($substantive->length===0 && $media->length===0 && $links->length===0) $emptySource=true;
+        }
         if ($emptySource) {
             foreach ($root->childNodes as $child) {
+                if ($child instanceof \DOMElement
+                    && preg_match('~(?:^|\s)exhibit-block(?:\s|$)~',(string)$child->getAttribute('class'))) {
+                    continue;
+                }
                 if ($child instanceof \DOMElement
                     || $child instanceof \DOMText && preg_replace('/[\s\x{00a0}\x{200b}\x{feff}]+/u','',(string)$child->nodeValue)!=='') {
                     $emptySource=false;
                     break;
                 }
             }
-            if ($emptySource && $xp->query('//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")]')->length) {
+            if ($emptySource && $blocks->length===0 && $xp->query('//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")]')->length) {
                 $emptySource=false;
             }
             $content=$xp->query('//*[@id="content"]')->item(0) ?? $xp->query('//body')->item(0);
@@ -595,6 +630,9 @@ class IndexController extends AbstractActionController
             foreach ($previewObjects as $object) {
                 if ($object->parentNode) $object->parentNode->replaceChild($previewDoc->createComment('Object content omitted'),$object);
             }
+            foreach (iterator_to_array((new \DOMXPath($previewDoc))->query('.//audio',$previewNode)) as $audio) {
+                if ($audio->parentNode) $audio->parentNode->removeChild($audio);
+            }
             $imageFallbacks=$this->replaceNarrativeImages($previewNode,$host,true);
             $b['external_images']=$imageFallbacks['external'];
             $b['html']=substr($previewDoc->saveHTML($previewNode),0,100000);
@@ -603,15 +641,16 @@ class IndexController extends AbstractActionController
             foreach ($xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-items ") or contains(concat(" ",normalize-space(@class)," ")," gallery ")]',$node) as $layout) {
                 $b['settings'][]=$layout->getAttribute('class');
             }
-            foreach ($xp->query('.//object[not(ancestor::object)] | .//embed[not(ancestor::object)] | .//video[not(ancestor::object)] | .//audio[not(ancestor::object)]',$node) as $unsupported) {
+            foreach ($xp->query('.//object[not(ancestor::object)] | .//embed[not(ancestor::object)] | .//video[not(ancestor::object)]',$node) as $unsupported) {
                 if ($unsupported->tagName==='object'
                     && !$xp->query('ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]',$unsupported)->length
                     && self::describePdfObject($unsupported,$host,$pageUrl)['valid']) continue;
                 $b['unsupported_media'][]=['type'=>strtolower($unsupported->tagName),'title'=>$unsupported->tagName==='object'?'Object attachment':(trim($unsupported->getAttribute('title'))?:'Untitled media')];
             }
-            $mediaNodes=iterator_to_array($xp->query('.//a[@href][.//img][not(ancestor::object)] | .//iframe[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])] | .//object[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$node));
+            $mediaNodes=iterator_to_array($xp->query('.//a[@href][.//img][not(ancestor::object)] | .//iframe[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])] | .//object[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])] | .//audio[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$node));
             $mediaNodes=array_values(array_filter($mediaNodes,function($mediaNode) use ($host) {
                 if (in_array(strtolower($mediaNode->nodeName),['iframe','object'],true)) return true;
+                if (strtolower($mediaNode->nodeName)==='audio') return true;
                 if ($this->itemId($mediaNode->getAttribute('href'),$host)!==null) return true;
                 return $this->hasExhibitItemAncestor($mediaNode);
             }));
@@ -636,6 +675,9 @@ class IndexController extends AbstractActionController
                         if (!empty($pdf['viewer']) && preg_match('~^(?:[a-z][a-z0-9+.-]*:|//)~i',$title)) {
                             $historical=self::describePdfSourceUrl($title);
                             $attachment['historical_source']=$historical['valid']?$historical['identity']:null;
+                        } elseif (self::validPdfFilename($title)) {
+                            $attachment['fallback_filename']=$title;
+                            $attachment['require_pdf_url_identity']=true;
                         }
                         $b['attachments'][]=$attachment;
                     } else {
@@ -649,6 +691,22 @@ class IndexController extends AbstractActionController
                         }
                         $b['embeds'][]=$embed;
                     }
+                    continue;
+                }
+                if ($mediaNode instanceof \DOMElement && strtolower($mediaNode->tagName)==='audio') {
+                    $src=trim($mediaNode->getAttribute('src'));
+                    $fallback=$mediaNode->getElementsByTagName('a')->item(0);
+                    $filename=$fallback instanceof \DOMElement ? trim($fallback->textContent) : '';
+                    $b['attachments'][]=[
+                        'type'=>'audio',
+                        'id'=>$this->mediaItemIdForNode($xp,$mediaNode,$node,$host),
+                        'caption'=>$captionHtml,
+                        'alt'=>null,
+                        'class'=>$mediaNode->getAttribute('class'),
+                        'src'=>$src,
+                        'path'=>parse_url($src,PHP_URL_PATH) ?: '',
+                        'fallback_filename'=>self::validAudioFilename($filename)?$filename:null,
+                    ];
                     continue;
                 }
                 $id=$this->itemId($mediaNode->getAttribute('href'),$host);
@@ -1196,12 +1254,23 @@ class IndexController extends AbstractActionController
                     $resolvedMedia=$this->resolveMapMedia($host,$location['item_id'],$location['src'],$item);
                     $media=$resolvedMedia['media'];
                     $caption=$this->validatedMapCaption($location['caption']);
-                    $mapMarkers[]=['title'=>$location['title'],'latitude'=>$location['lat'],'longitude'=>$location['lng'],'caption'=>$caption];
+                    $mapMarkers[]=[
+                        'title'=>$location['title'],
+                        'latitude'=>$location['lat'],
+                        'longitude'=>$location['lng'],
+                        'caption'=>$caption,
+                        'media_type'=>$resolvedMedia['type']??'image',
+                        'document_url'=>$resolvedMedia['document_url']??null,
+                    ];
                     $number=count($mapMarkers);
                     $attachmentCaption='<p>'.$number.'. '.htmlspecialchars($location['title'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'</p>';
-                    if ($location['alt']!=='') $attachmentCaption.='<p>Image description: '.htmlspecialchars($location['alt'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'</p>';
+                    if (($resolvedMedia['type']??'image')==='pdf') {
+                        $attachmentCaption.='<p>Verified archival document.</p>';
+                    } elseif ($location['alt']!=='') {
+                        $attachmentCaption.='<p>Image description: '.htmlspecialchars($location['alt'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'</p>';
+                    }
                     $mapAttachments[]=['o:item'=>['o:id'=>(int)$item->id()],'o:media'=>['o:id'=>(int)$media->id()],'o:caption'=>$this->validatedMapCaption($attachmentCaption.$caption)];
-                    $mapResolutions[]=['remote_item_id'=>$location['item_id'],'remote_file_id'=>$resolvedMedia['remote_file_id'],'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'title'=>$location['title'],'latitude'=>$location['lat'],'longitude'=>$location['lng']];
+                    $mapResolutions[]=['type'=>$resolvedMedia['type']??'image','remote_item_id'=>$location['item_id'],'remote_file_id'=>$resolvedMedia['remote_file_id'],'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'title'=>$location['title'],'latitude'=>$location['lat'],'longitude'=>$location['lng'],'method'=>$resolvedMedia['method']];
                     if (isset($resolvedMedia['evidence_fingerprint'])) $mapResolutions[count($mapResolutions)-1]['evidence_fingerprint']=$resolvedMedia['evidence_fingerprint'];
                     $this->lastMapResolutions=$mapResolutions;
                 }
@@ -1211,11 +1280,11 @@ class IndexController extends AbstractActionController
                     $mapListBlock=['o:layout'=>'html','o:data'=>['html'=>$this->mapLocationList($mapMarkers,$mappingAvailable)]];
                     $mapMediaBlock=['o:layout'=>'media','o:data'=>['layout'=>'','media_display'=>'thumbnail','thumbnail_type'=>'square','show_title_option'=>'item_title'],'o:attachment'=>$mapAttachments];
                     $warnings[]=$mappingAvailable
-                        ? 'Map block '.($blockIndex+1).' uses Mapping 2.4.1 and its configured basemap. Popups contain text only; photographs, links and captions are in the accompanying location list and media block.'
-                        : 'Mapping 2.4.1 is unavailable or unsupported. Map block '.($blockIndex+1).' will be imported as a static location list and photographs without interactivity.';
-                    $warnings[]='Map locations with the same coordinates may overlap. The ordered location list and photographs remain available if tiles or Mapping are unavailable.';
+                        ? 'Map block '.($blockIndex+1).' uses Mapping 2.4.1 and its configured basemap. Popups contain text only; verified media, links and captions are in the accompanying location list and media block.'
+                        : 'Mapping 2.4.1 is unavailable or unsupported. Map block '.($blockIndex+1).' will be imported as a static location list and verified media without interactivity.';
+                    $warnings[]='Map locations with the same coordinates may overlap. The ordered location list and verified media remain available if tiles or Mapping are unavailable.';
                     if ($mappingAvailable) $warnings[]="Mapping's fit-all-features control does not include these overlay locations. The initial view is fitted to their bounds.";
-                    $warnings[]="If a selected local map photograph is later removed, Omeka may display its item's primary media instead; review attachments after media changes.";
+                    $warnings[]="If selected local map media are later removed, Omeka may display an item's primary media instead; review attachments after media changes.";
                 }
             }
             $imageAttachments=array_filter($b['attachments'],fn($attachment)=>($attachment['type']??'image')==='image');
@@ -1237,8 +1306,12 @@ class IndexController extends AbstractActionController
                 if (($a['type']??'image')==='pdf' && array_key_exists('historical_source',$a) && $a['historical_source']===null) {
                     throw new \RuntimeException('PDF viewer title contains an invalid historical source URL.');
                 }
-                if (($a['type']??'image')==='pdf' && ($a['id']===null || isset($a['historical_source']))) {
-                    $resolution=$this->resolvePdfBySource($host,$a['historical_source']??$a['src']??'',$sourceRoot,isset($a['historical_source'])?$a['src']:null,$a['id'],$a['fallback_filename']??null);
+                if (($a['type']??'image')==='audio') {
+                    $resolution=$this->resolveAudioBySource($host,$a['src']??'',$sourceRoot,$a['fallback_filename']??null);
+                    $item=$resolution['item'];
+                    $remoteItemId=$resolution['remote_item_id'];
+                } elseif (($a['type']??'image')==='pdf' && ($a['id']===null || isset($a['historical_source']))) {
+                    $resolution=$this->resolvePdfBySource($host,$a['historical_source']??$a['src']??'',$sourceRoot,isset($a['historical_source'])?$a['src']:null,$a['id'],$a['fallback_filename']??null,$a['require_pdf_url_identity']??false);
                     $item=$resolution['item'];
                     $remoteItemId=$resolution['remote_item_id'];
                 } else {
@@ -1416,11 +1489,15 @@ class IndexController extends AbstractActionController
     private function mapLocationList(array $markers,bool $mappingAvailable): string
     {
         $notice=$mappingAvailable
-            ? 'The interactive map requires the Mapping module. If the map or its tiles are unavailable, use the locations and photographs below.'
-            : 'Interactive map unavailable during import: Mapping 2.4.1 was unavailable or unsupported. The locations and photographs are provided below as a static alternative.';
-        $html='<p>'.$notice.'</p><p>Locations in source order; photographs and local item links follow in the same order:</p><ol>';
+            ? 'The interactive map requires the Mapping module. If the map or its tiles are unavailable, use the locations and verified media below.'
+            : 'Interactive map unavailable during import: Mapping 2.4.1 was unavailable or unsupported. The locations and verified media are provided below as a static alternative.';
+        $html='<p>'.$notice.'</p><p>Locations in source order; verified media and local document links follow in the same order:</p><ol>';
         foreach ($markers as $marker) {
-            $html.='<li>'.htmlspecialchars($marker['title'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').' (latitude '.$marker['latitude'].', longitude '.$marker['longitude'].')</li>';
+            $html.='<li>'.htmlspecialchars($marker['title'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').' (latitude '.$marker['latitude'].', longitude '.$marker['longitude'].')';
+            if (($marker['media_type']??'image')==='pdf' && is_string($marker['document_url']??null)) {
+                $html.=' — <a href="'.htmlspecialchars($marker['document_url'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'">Open verified local document</a>';
+            }
+            $html.='</li>';
         }
         $html.='</ol>';
         if (!$this->purifier) return $html;
@@ -1433,8 +1510,10 @@ class IndexController extends AbstractActionController
             if ($lists->length!==1) return null;
             $items=$xp->query('./li',$lists->item(0));
             $texts=[];
+            $links=[];
             foreach ($items as $item) $texts[]=trim($item->textContent);
-            return [trim($doc->getElementsByTagName('div')->item(0)->textContent),$texts];
+            foreach ($xp->query('//ol/li/a[@href]') as $link) $links[]=$link->getAttribute('href');
+            return [trim($doc->getElementsByTagName('div')->item(0)->textContent),$texts,$links];
         };
         $before=$extract($html);
         if ($before===null || $before!==$extract($purified)) throw new \RuntimeException('The configured HTML purifier cannot preserve the accessible map location list.');
@@ -1681,6 +1760,11 @@ class IndexController extends AbstractActionController
             throw new MediaResolutionException(ucfirst($status).' '.$mediaLabel.': the thumbnail must match exactly one Classic file.',$status,$localItemId);
         }
         $file=$matches[0];
+        if (in_array(strtolower((string)($file['mime_type']??'')),['application/pdf','application/x-pdf'],true)) {
+            $result=$this->resolveMapPdfByChecksum($host,$remoteItemId,$item,$media,$files,$file);
+            $this->imageChecksumCache[$cacheKey]=$result;
+            return $result;
+        }
         if (!isset($file['mime_type']) || !is_string($file['mime_type']) || !str_starts_with(strtolower($file['mime_type']),'image/')) {
             throw new MediaResolutionException('Missing '.$mediaLabel.': the Classic file is not a verified image.','missing',$localItemId);
         }
@@ -1735,6 +1819,105 @@ class IndexController extends AbstractActionController
             throw new MediaResolutionException('Missing '.$mediaLabel.': the verified local image has no thumbnail.','missing',$localItemId,[(int)$candidates[0]->id()]);
         }
         return ['media'=>$candidates[0],'remote_file_id'=>(int)$file['id'],'method'=>'Exact Classic thumbnail and local original URL'];
+    }
+    private function resolveMapPdfByChecksum($host,$remoteItemId,$item,array $media,array $files,array $file): array
+    {
+        $itemId=(int)$item->id();
+        $filename=$file['original_filename']??null;
+        if (!self::validPdfFilename($filename) || !isset($file['id']) || !is_numeric($file['id']) || (int)$file['id']<1) {
+            throw new MediaResolutionException('Missing map media: the matching Classic PDF has no valid archival filename.','missing',$itemId,[],'pdf');
+        }
+        $originals=[];
+        foreach (self::fileUrlValues($file['file_urls']['original']??null) as $url) {
+            $identity=self::describePdfSourceUrl($url);
+            if (!$identity['valid']) throw new \RuntimeException('Map PDF checksum candidate has an invalid Classic original URL.');
+            $originals[$identity['identity']]=true;
+        }
+        if (count($originals)!==1) throw new MediaResolutionException('Ambiguous map media: the Classic PDF has missing or ambiguous original URLs.','ambiguous',$itemId,[],'pdf');
+        $original=array_key_first($originals);
+        $matchingIds=0;
+        $matchingNames=0;
+        foreach ($files as $record) {
+            if ((int)($record['id']??0)===(int)$file['id']) ++$matchingIds;
+            if (($record['original_filename']??null)===$filename) ++$matchingNames;
+        }
+        if ($matchingIds!==1 || $matchingNames!==1) {
+            throw new MediaResolutionException('Ambiguous map media: Classic PDF identity or archival filename is not unique.','ambiguous',$itemId,[],'pdf');
+        }
+        $source='https://'.$host;
+        $mappings=$this->db->fetchAllAssociative(
+            'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
+            [$itemId,$source.'/api',$source.'/api/','item']
+        );
+        if (count($mappings)!==1 || !isset($mappings[0]['remote_id']) || (string)$mappings[0]['remote_id']!==(string)$remoteItemId) {
+            throw new \RuntimeException('Map PDF checksum candidate has missing or ambiguous source-specific item mappings.');
+        }
+        $owners=$this->db->fetchAllAssociative(
+            'SELECT DISTINCT r.item_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.endpoint IN (?, ?) AND r.remote_type = ? AND r.remote_id = ?',
+            [$source.'/api',$source.'/api/','item',$remoteItemId]
+        );
+        if (count($owners)!==1 || !isset($owners[0]['item_id']) || (string)$owners[0]['item_id']!==(string)$itemId) {
+            throw new \RuntimeException('Map PDF checksum candidate has a missing or ambiguous reverse item mapping.');
+        }
+        $candidates=[];
+        foreach ($media as $localMedia) {
+            if (!method_exists($localMedia,'source') || !method_exists($localMedia,'mediaType')
+                || !in_array(strtolower((string)$localMedia->mediaType()),['application/pdf','application/x-pdf'],true)) continue;
+            $localSource=(string)$localMedia->source();
+            $localIdentity=self::describePdfSourceUrl($localSource);
+            if ($localSource===$filename || $localIdentity['valid'] && $localIdentity['identity']===$original) {
+                $candidates[]=$localMedia;
+            }
+        }
+        if (!$candidates) throw new MediaResolutionException('Missing map media: no item-owned local PDF matches the verified Classic document.','missing',$itemId,[],'pdf');
+        if (count($candidates)>8) throw new \RuntimeException('PDF checksum fallback exceeded its local candidate limit.');
+        $verified=[];
+        $candidateErrors=[];
+        $this->pdfFallbackActive=true;
+        try {
+            foreach ($candidates as $candidate) {
+                try {
+                    $localSource=(string)$candidate->source();
+                    $allowedSources=$localSource===$filename?[]:[$localSource];
+                    $this->verifyChecksumCandidate($candidate,$file,['application/pdf','application/x-pdf'],'PDF',$itemId,$filename,$allowedSources);
+                    $verified[]=$candidate;
+                } catch (\RuntimeException $e) {
+                    $candidateErrors[]=$e;
+                }
+            }
+        } finally {
+            $this->pdfFallbackActive=false;
+        }
+        if (count($verified)!==1) {
+            foreach ($candidateErrors as $candidateError) {
+                if (str_contains($candidateError->getMessage(),'file read budget')
+                    || str_contains($candidateError->getMessage(),'30-second')
+                    || str_contains($candidateError->getMessage(),'time limit')) throw $candidateError;
+            }
+            throw new MediaResolutionException(
+                count($verified)>1?'Ambiguous map media: multiple item-owned local PDFs match the Classic checksums.':'Missing map media: Classic PDF MIME, size, MD5 or local SHA-256 verification failed.',
+                count($verified)>1?'ambiguous':'missing',
+                $itemId,
+                array_map(fn($candidate)=>(int)$candidate->id(),$verified),
+                'pdf'
+            );
+        }
+        $evidence=hash('sha256',json_encode([
+            $remoteItemId,(int)$file['id'],$filename,$original,(int)$file['size'],
+            strtolower($file['authentication']),$itemId,(int)$verified[0]->id(),strtolower($verified[0]->sha256()),
+        ],JSON_THROW_ON_ERROR));
+        $documentUrl=method_exists($verified[0],'originalUrl')?self::urlWithoutQuery($verified[0]->originalUrl()):null;
+        if (!is_string($documentUrl) || $documentUrl==='' || !preg_match('~^https?://~i',$documentUrl)) {
+            throw new MediaResolutionException('Missing map media: the verified local PDF has no safe local document URL.','missing',$itemId,[(int)$verified[0]->id()],'pdf');
+        }
+        return [
+            'media'=>$verified[0],
+            'remote_file_id'=>(int)$file['id'],
+            'method'=>'Verified Classic PDF original_filename, legacy MD5 and local SHA-256',
+            'type'=>'pdf',
+            'document_url'=>$documentUrl,
+            'evidence_fingerprint'=>$evidence,
+        ];
     }
     private function verifiedEquivalentMediaCandidates($host,$remoteItemId,$item,array $media,array $files,array $file,$identity,array $candidates): array
     {
@@ -1857,7 +2040,8 @@ class IndexController extends AbstractActionController
         $filename=$file['original_filename']??null;
         $mime=strtolower((string)($file['mime_type']??''));
         $mediaLabel=$context==='map'?'map media':'image media';
-        if (!self::validImageFilename($filename,$mime)) {
+        $renamedPngWithImageExtension=$mime==='image/png' && is_string($filename) && preg_match('~\.jpe?g$~iD',$filename)===1;
+        if (!self::validImageFilename($filename,$mime) && !$renamedPngWithImageExtension) {
             throw new MediaResolutionException('Missing '.$mediaLabel.': no supported Classic image filename is available.','missing',$itemId);
         }
         $originals=[];
@@ -1876,11 +2060,18 @@ class IndexController extends AbstractActionController
         }
         if ($originalCount!==1 || $filenameCount!==1) throw new MediaResolutionException('Ambiguous '.$mediaLabel.': Classic original URL or filename is not unique.','ambiguous',$itemId);
         $candidates=[];
+        $exactFilenameMatches=[];
         foreach ($media as $localMedia) {
-            if (method_exists($localMedia,'source') && $localMedia->source()===$filename) $candidates[]=$localMedia;
+            if (method_exists($localMedia,'source') && $localMedia->source()===$filename) $exactFilenameMatches[]=$localMedia;
+            if (!method_exists($localMedia,'item') || !$localMedia->item() || (int)$localMedia->item()->id()!==$itemId) continue;
+            if (!method_exists($localMedia,'mediaType') || strtolower((string)$localMedia->mediaType())!==$mime) continue;
+            if (!method_exists($localMedia,'hasThumbnails') || !$localMedia->hasThumbnails()) continue;
+            $candidates[]=$localMedia;
         }
-        if (count($candidates)>1) throw new MediaResolutionException('Ambiguous '.$mediaLabel.': multiple local images have the Classic filename.','ambiguous',$itemId,array_map(fn($m)=>(int)$m->id(),$candidates));
-        if (!$candidates) throw new MediaResolutionException('Missing '.$mediaLabel.': no local image has the Classic filename.','missing',$itemId);
+        if (count($exactFilenameMatches)>1) {
+            throw new MediaResolutionException('Ambiguous '.$mediaLabel.': multiple local images have the Classic filename.','ambiguous',$itemId,array_map(fn($m)=>(int)$m->id(),$exactFilenameMatches));
+        }
+        if (!$candidates) throw new MediaResolutionException('Missing '.$mediaLabel.': no item-owned local image has the verified Classic MIME type.','missing',$itemId);
         $source='https://'.$host;
         $mappings=$this->db->fetchAllAssociative(
             'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
@@ -1895,19 +2086,136 @@ class IndexController extends AbstractActionController
         $local=$candidates[0];
         if (!method_exists($local,'hasThumbnails') || !$local->hasThumbnails()) throw new \RuntimeException('Image checksum candidate has no local thumbnail.');
         $this->imageChecksumStarted=hrtime(true);
+        $verified=[];
+        $candidateErrors=[];
         try {
-            $this->verifyChecksumCandidate($local,$file,[$mime],'Image',$itemId,$filename);
+            foreach ($candidates as $candidate) {
+                try {
+                    $allowedSources=[(string)(method_exists($candidate,'source')?$candidate->source():'')];
+                    $this->verifyChecksumCandidate($candidate,$file,[$mime],'Image',$itemId,$filename,$allowedSources);
+                    $verified[]=$candidate;
+                } catch (\RuntimeException $e) {
+                    $candidateErrors[]=$e;
+                    continue;
+                }
+            }
         } finally {
             $this->imageChecksumElapsed+=hrtime(true)-$this->imageChecksumStarted;
             $this->imageChecksumStarted=null;
         }
+        if (count($verified)!==1) {
+            foreach ($candidateErrors as $candidateError) {
+                if (str_contains($candidateError->getMessage(),'file read budget')
+                    || str_contains($candidateError->getMessage(),'30-second')
+                    || str_contains($candidateError->getMessage(),'time limit')) {
+                    throw $candidateError;
+                }
+            }
+            throw new MediaResolutionException(
+                count($verified)>1?'Ambiguous '.$mediaLabel.': multiple item-owned local images match the Classic file checksums.':'Missing '.$mediaLabel.': Classic checksum verification failed or no item-owned local image matches the Classic MIME, size and checksums.',
+                count($verified)>1?'ambiguous':'missing',
+                $itemId,
+                array_map(fn($m)=>(int)$m->id(),$verified)
+            );
+        }
+        $local=$verified[0];
         $evidence=hash('sha256',json_encode([$identity,$original,$remoteItemId,(int)$file['id'],$filename,(int)$file['size'],strtolower($file['authentication']),(int)$local->id(),strtolower($local->sha256())],JSON_THROW_ON_ERROR));
-        return ['media'=>$local,'remote_file_id'=>(int)$file['id'],'method'=>'Exact Classic image URL and legacy MD5 with verified local SHA-256','evidence_fingerprint'=>$evidence];
+        return ['media'=>$local,'remote_file_id'=>(int)$file['id'],'method'=>'Renamed or mismatched archival filename; Classic MIME, size, legacy MD5 and local SHA-256 verified','evidence_fingerprint'=>$evidence];
     }
     private static function isPdfMedia($media): bool
     {
         return is_object($media) && method_exists($media,'mediaType')
             && in_array(strtolower((string)$media->mediaType()),['application/pdf','application/x-pdf'],true);
+    }
+    private static function validAudioFilename($filename): bool
+    {
+        return is_string($filename) && strlen($filename)<=255
+            && trim($filename)===$filename
+            && preg_match('~^[^/\\\\\x00-\x1f\x7f]+\.mp3$~iD',$filename)===1;
+    }
+    private function resolveAudioBySource($host,$audioUrl,$source,$fallbackFilename=null)
+    {
+        $parts=parse_url($audioUrl);
+        if ($parts===false || strtolower($parts['scheme']??'')!=='https' || !isset($parts['host'])
+            || isset($parts['user']) || isset($parts['pass']) || isset($parts['port']) || isset($parts['fragment'])
+            || filter_var($parts['host'],FILTER_VALIDATE_IP)!==false
+            || !preg_match('~^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$~iD',$parts['host'])
+            || !preg_match('~\.mp3$~iD',rawurldecode($parts['path']??''))) {
+            throw new MediaResolutionException('Missing audio media: the source is not a validated HTTPS MP3 URL.','missing',0,[],'audio');
+        }
+        $identity=self::mediaUrlIdentity($audioUrl,$host);
+        if ($identity===null) throw new MediaResolutionException('Missing audio media: the MP3 source URL could not be normalized safely.','missing',0,[],'audio');
+        $urlFilename=rawurldecode(basename($parts['path']));
+        $filenames=[];
+        if (self::validAudioFilename($urlFilename)) $filenames[strtolower($urlFilename)]=true;
+        if (self::validAudioFilename($fallbackFilename)) $filenames[strtolower($fallbackFilename)]=true;
+        if (!$filenames) throw new MediaResolutionException('Missing audio media: no safe MP3 filename is available.','missing',0,[],'audio');
+        $candidates=$this->db->fetchAllAssociative(
+            'SELECT DISTINCT m.id AS media_id, m.item_id, m.source, m.media_type FROM media m INNER JOIN item i ON i.id = m.item_id INNER JOIN omekaimport_record r ON r.item_id = m.item_id WHERE LOWER(m.media_type) IN (?, ?, ?, ?, ?) AND m.source IS NOT NULL AND r.endpoint IN (?, ?) AND r.remote_type = ?',
+            ['audio/mpeg','audio/mp3','audio/mpeg3','audio/x-mpeg','audio/x-mpeg-3',$source.'/api',$source.'/api/','item']
+        );
+        $matches=[];
+        foreach ($candidates as $candidate) {
+            if (!isset($candidate['media_id'],$candidate['item_id'],$candidate['source'],$candidate['media_type'])
+                || !ctype_digit((string)$candidate['media_id']) || !ctype_digit((string)$candidate['item_id'])) continue;
+            $sourceValue=(string)$candidate['source'];
+            $localFilename=preg_match('~^(?:https?:)?//~i',$sourceValue)
+                ? rawurldecode(basename((string)parse_url($sourceValue,PHP_URL_PATH)))
+                : $sourceValue;
+            if (!isset($filenames[strtolower($localFilename)])) continue;
+            $itemId=(int)$candidate['item_id'];
+            $mappings=$this->db->fetchAllAssociative(
+                'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
+                [$itemId,$source.'/api',$source.'/api/','item']
+            );
+            if (count($mappings)!==1 || !isset($mappings[0]['remote_id'])) continue;
+            $remoteId=(int)$mappings[0]['remote_id'];
+            $owners=$this->db->fetchAllAssociative(
+                'SELECT DISTINCT r.item_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.endpoint IN (?, ?) AND r.remote_type = ? AND r.remote_id = ?',
+                [$source.'/api',$source.'/api/','item',$remoteId]
+            );
+            if (count($owners)!==1 || (int)($owners[0]['item_id']??0)!==$itemId) continue;
+            $files=$this->remoteFiles($host,$remoteId);
+            $fileMatches=[];
+            foreach ($files as $file) {
+                $originals=self::fileUrlValues($file['file_urls']['original']??null);
+                $originalMatched=false;
+                foreach ($originals as $original) {
+                    if (self::mediaUrlIdentity($original,$host)===$identity) {
+                        $originalMatched=true;
+                        break;
+                    }
+                }
+                if (!$originalMatched) continue;
+                if (($file['mime_type']??null)===null || !in_array(strtolower((string)$file['mime_type']),['audio/mpeg','audio/mp3','audio/mpeg3','audio/x-mpeg','audio/x-mpeg-3'],true)) continue;
+                if (($file['original_filename']??null)!==$localFilename && ($file['original_filename']??null)!==$fallbackFilename) continue;
+                $fileMatches[]=$file;
+            }
+            if (count($fileMatches)!==1) continue;
+            $file=$fileMatches[0];
+            $item=$this->api->read('items',$itemId)->getContent();
+            if ((int)$item->id()!==$itemId || !is_iterable($item->media())) continue;
+            $mediaMatches=[];
+            foreach ($item->media() as $media) {
+                if ((int)$media->id()!==(int)$candidate['media_id']) continue;
+                if (!method_exists($media,'item') || (int)$media->item()->id()!==$itemId) continue;
+                if (!method_exists($media,'mediaType') || !in_array(strtolower((string)$media->mediaType()),['audio/mpeg','audio/mp3','audio/mpeg3','audio/x-mpeg','audio/x-mpeg-3'],true)) continue;
+                if (method_exists($media,'size') && (string)$media->size()!==(string)($file['size']??'')) continue;
+                $mediaMatches[]=$media;
+            }
+            if (count($mediaMatches)!==1) continue;
+            $matches[]=['item'=>$item,'media'=>$mediaMatches[0],'remote_item_id'=>$remoteId,'method'=>'Exact Classic MP3 URL, filename, MIME, size and source-specific ownership'];
+        }
+        if (count($matches)!==1) {
+            throw new MediaResolutionException(
+                count($matches)>1?'Ambiguous audio media: multiple verified Classic MP3 records exist.':'Missing audio media: no unambiguously verified Classic MP3 record exists.',
+                count($matches)>1?'ambiguous':'missing',
+                0,
+                array_values(array_unique(array_map(fn($match)=>(int)$match['media']->id(),$matches))),
+                'audio'
+            );
+        }
+        return $matches[0];
     }
     private function resolvePdfMedia($host,$remoteItemId,$pdfUrl,$item)
     {
@@ -1962,7 +2270,17 @@ class IndexController extends AbstractActionController
         }
         return ['media'=>$localMatches[0],'method'=>'Exact embedded PDF URL match via Classic file metadata'];
     }
-    private function resolvePdfByFilenameAndChecksum($host,$source,$identity,$expectedRemoteItemId=null,$filenameHint=null)
+    private function resolvePdfByFilenameAndChecksum($host,$source,$identity,$expectedRemoteItemId=null,$filenameHint=null,$requireUrlIdentity=false)
+    {
+        $previousActive=$this->pdfFallbackActive;
+        $this->pdfFallbackActive=true;
+        try {
+            return $this->resolvePdfByFilenameAndChecksumBounded($host,$source,$identity,$expectedRemoteItemId,$filenameHint,$requireUrlIdentity);
+        } finally {
+            $this->pdfFallbackActive=$previousActive;
+        }
+    }
+    private function resolvePdfByFilenameAndChecksumBounded($host,$source,$identity,$expectedRemoteItemId=null,$filenameHint=null,$requireUrlIdentity=false)
     {
         $this->checkPdfFallbackBudget();
         if (!$this->fileStore instanceof \Omeka\File\Store\Local) {
@@ -1975,6 +2293,30 @@ class IndexController extends AbstractActionController
         $urlFilename=is_string($urlPath)?rawurldecode(basename($urlPath)):'';
         if (self::validPdfFilename($urlFilename)) $filenames[$urlFilename]=true;
         if (self::validPdfFilename($filenameHint)) $filenames[$filenameHint]=true;
+        $mappedFiles=[];
+        if ($expectedRemoteItemId!==null) {
+            foreach ($this->remoteFiles($host,$expectedRemoteItemId) as $file) {
+                $signals=[];
+                if (is_string($file['original_filename']??null) && str_contains((string)$file['original_filename'],'://')) $signals[]=(string)$file['original_filename'];
+                array_push($signals,...self::fileUrlValues($file['file_urls']['original']??null));
+                foreach ($signals as $signal) {
+                    $fileIdentity=self::describePdfSourceUrl($signal);
+                    if ($fileIdentity['valid'] && $fileIdentity['identity']===$sourceInfo['identity']) {
+                        $mappedFiles[(int)($file['id']??0)]=$file;
+                        break;
+                    }
+                }
+            }
+            if (count($mappedFiles)>1) throw new MediaResolutionException('Ambiguous PDF media: multiple mapped Classic files match this embedded source URL.','ambiguous',0,[],'pdf');
+            if ($mappedFiles) {
+                $mappedFile=reset($mappedFiles);
+                if (!in_array(strtolower((string)($mappedFile['mime_type']??'')),['application/pdf','application/x-pdf'],true)) {
+                    throw new MediaResolutionException('Unsupported PDF media: the exact mapped Classic file does not have a PDF MIME type.','missing',0,[],'pdf');
+                }
+                $mappedFilename=$mappedFile['original_filename']??null;
+                if (self::validPdfFilename($mappedFilename)) $filenames[$mappedFilename]=true;
+            }
+        }
         if (!$filenames) throw new MediaResolutionException('Missing PDF media: no safe filename metadata is available for fallback.','missing',0,[],'pdf');
         $filenameLookup=[];
         foreach (array_keys($filenames) as $filename) $filenameLookup[strtolower($filename)]=true;
@@ -2027,78 +2369,130 @@ class IndexController extends AbstractActionController
         if ($filenameCandidates) {
             $candidates=$filenameCandidates;
         }
-        if (count($candidates)>8) {
-            throw new \RuntimeException('PDF checksum fallback exceeded its local candidate limit.');
-        }
         if (!$candidates) {
             throw new MediaResolutionException('Missing PDF media: no local filename-backed PDF candidates are available.','missing',0,[],'pdf');
         }
-        $matches=[];
-        $this->pdfFallbackActive=true;
-        try {
-            foreach ($candidates as $candidate) {
-                $this->checkPdfFallbackBudget();
-                $itemId=(int)$candidate['item_id'];
-                $mediaId=(int)$candidate['media_id'];
-                $filename=$candidate['filename'];
-                $mappings=$this->db->fetchAllAssociative(
-                    'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
-                    [$itemId,$source.'/api',$source.'/api/','item']
-                );
-                $remoteIds=[];
-                foreach ($mappings as $mapping) {
-                    if (!isset($mapping['remote_id']) || !ctype_digit((string)$mapping['remote_id']) || (int)$mapping['remote_id']<1 || (int)$mapping['remote_id']>2147483647) {
-                        throw new \RuntimeException('PDF filename/checksum candidate has an invalid source mapping.');
-                    }
-                    $remoteIds[(int)$mapping['remote_id']]=true;
-                }
-                if (count($remoteIds)!==1) continue;
-                $remoteId=(int)array_key_first($remoteIds);
-                if ($expectedRemoteItemId!==null && $remoteId!==$expectedRemoteItemId) continue;
-                $owners=$this->db->fetchAllAssociative(
-                    'SELECT DISTINCT r.item_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.endpoint IN (?, ?) AND r.remote_type = ? AND r.remote_id = ?',
-                    [$source.'/api',$source.'/api/','item',$remoteId]
-                );
-                if (count($owners)!==1 || !isset($owners[0]['item_id']) || (string)$owners[0]['item_id']!==(string)$itemId) {
-                    throw new \RuntimeException('PDF filename/checksum candidate has missing or ambiguous reverse item ownership.');
-                }
-                $files=$this->remoteFiles($host,$remoteId);
-                $fileMatches=[];
-                foreach ($files as $file) {
-                    if (($file['original_filename']??null)!==$filename) continue;
-                    $fileMatches[]=$file;
-                }
-                if (count($fileMatches)>1) continue;
-                if (!$fileMatches) continue;
-                $file=$fileMatches[0];
-                $item=$this->api->read('items',$itemId)->getContent();
-                if ((int)$item->id()!==$itemId || !is_iterable($item->media())) continue;
-                $mediaMatches=[];
-                foreach ($item->media() as $media) {
-                    if ((int)$media->id()!==$mediaId) continue;
-                    $mediaMatches[]=$media;
-                }
-                if (count($mediaMatches)!==1) continue;
-                $media=$mediaMatches[0];
-                try {
-                    $this->verifyChecksumCandidate($media,$file,['application/pdf','application/x-pdf'],'PDF',$itemId,$filename);
-                } catch (\RuntimeException $e) {
-                    continue;
-                }
-                $evidence=hash('sha256',json_encode([
-                    $filename,$remoteId,(int)$file['id'],(int)$file['size'],
-                    strtolower($file['authentication']),$itemId,$mediaId,strtolower($media->sha256())
-                ],JSON_THROW_ON_ERROR));
-                $matches[]=[
-                    'item'=>$item,
-                    'media'=>$media,
-                    'remote_item_id'=>$remoteId,
-                    'method'=>'Verified Classic PDF original_filename, legacy MD5 and local SHA-256',
-                    'evidence_fingerprint'=>$evidence,
-                ];
+        $identityCandidates=[];
+        foreach ($candidates as $candidate) {
+            $itemId=(int)$candidate['item_id'];
+            $mappings=$this->db->fetchAllAssociative(
+                'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
+                [$itemId,$source.'/api',$source.'/api/','item']
+            );
+            $remoteIds=[];
+            foreach ($mappings as $mapping) {
+                if (isset($mapping['remote_id']) && ctype_digit((string)$mapping['remote_id'])) $remoteIds[(int)$mapping['remote_id']]=true;
             }
-        } finally {
-            $this->pdfFallbackActive=false;
+            if (count($remoteIds)!==1) continue;
+            $remoteId=(int)array_key_first($remoteIds);
+            if ($expectedRemoteItemId!==null && $remoteId!==$expectedRemoteItemId) continue;
+            foreach ($this->remoteFiles($host,$remoteId) as $file) {
+                $signals=[];
+                if (is_string($file['original_filename']??null) && str_contains((string)$file['original_filename'],'://')) $signals[]=(string)$file['original_filename'];
+                array_push($signals,...self::fileUrlValues($file['file_urls']['original']??null));
+                foreach ($signals as $signal) {
+                    $fileIdentity=self::describePdfSourceUrl($signal);
+                    if ($fileIdentity['valid'] && $fileIdentity['identity']===$sourceInfo['identity']) {
+                        $identityCandidates[$candidate['media_id']]=$candidate;
+                        break;
+                    }
+                }
+            }
+        }
+        if ($identityCandidates) $candidates=$identityCandidates;
+        if (count($candidates)>8) {
+            throw new \RuntimeException('PDF checksum fallback exceeded its local candidate limit.');
+        }
+        $matches=[];
+        foreach ($candidates as $candidate) {
+            $this->checkPdfFallbackBudget();
+            $itemId=(int)$candidate['item_id'];
+            $mediaId=(int)$candidate['media_id'];
+            $filename=$candidate['filename'];
+            $mappings=$this->db->fetchAllAssociative(
+                'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
+                [$itemId,$source.'/api',$source.'/api/','item']
+            );
+            $remoteIds=[];
+            foreach ($mappings as $mapping) {
+                if (!isset($mapping['remote_id']) || !ctype_digit((string)$mapping['remote_id']) || (int)$mapping['remote_id']<1 || (int)$mapping['remote_id']>2147483647) {
+                    throw new \RuntimeException('PDF filename/checksum candidate has an invalid source mapping.');
+                }
+                $remoteIds[(int)$mapping['remote_id']]=true;
+            }
+            if (count($remoteIds)!==1) continue;
+            $remoteId=(int)array_key_first($remoteIds);
+            if ($expectedRemoteItemId!==null && $remoteId!==$expectedRemoteItemId) continue;
+            $owners=$this->db->fetchAllAssociative(
+                'SELECT DISTINCT r.item_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.endpoint IN (?, ?) AND r.remote_type = ? AND r.remote_id = ?',
+                [$source.'/api',$source.'/api/','item',$remoteId]
+            );
+            if (count($owners)!==1 || !isset($owners[0]['item_id']) || (string)$owners[0]['item_id']!==(string)$itemId) {
+                throw new \RuntimeException('PDF filename/checksum candidate has missing or ambiguous reverse item ownership.');
+            }
+            $files=$this->remoteFiles($host,$remoteId);
+            $fileMatches=[];
+            $identityMatches=[];
+            foreach ($files as $file) {
+                $exactIdentity=false;
+                $signals=[];
+                if (is_string($file['original_filename']??null) && str_contains((string)$file['original_filename'],'://')) $signals[]=(string)$file['original_filename'];
+                array_push($signals,...self::fileUrlValues($file['file_urls']['original']??null));
+                foreach ($signals as $signal) {
+                    $fileIdentity=self::describePdfSourceUrl($signal);
+                    if ($fileIdentity['valid'] && $fileIdentity['identity']===$sourceInfo['identity']) {
+                        $exactIdentity=true;
+                        break;
+                    }
+                }
+                if ($requireUrlIdentity && $exactIdentity) {
+                    $originals=[]; $invalid=false;
+                    foreach (self::fileUrlValues($file['file_urls']['original']??null) as $url) {
+                        $original=self::describePdfSourceUrl($url);
+                        if (!$original['valid']) $invalid=true;
+                        else $originals[$original['identity']]=true;
+                    }
+                    if ($invalid || count($originals)>1) {
+                        throw new MediaResolutionException('Ambiguous PDF media: the Classic file has conflicting or invalid original URL identities.','ambiguous',$itemId,[$mediaId],'pdf');
+                    }
+                    if (!isset($originals[$sourceInfo['identity']])) continue;
+                }
+                if ($exactIdentity) $identityMatches[]=$file;
+                elseif (!$requireUrlIdentity && ($file['original_filename']??null)===$filename) $fileMatches[]=$file;
+            }
+            if ($identityMatches) {
+                $fileMatches=$identityMatches;
+            }
+            if (count($fileMatches)>1) continue;
+            if (!$fileMatches) continue;
+            $file=$fileMatches[0];
+            $item=$this->api->read('items',$itemId)->getContent();
+            if ((int)$item->id()!==$itemId || !is_iterable($item->media())) continue;
+            $mediaMatches=[];
+            foreach ($item->media() as $media) {
+                if ((int)$media->id()!==$mediaId) continue;
+                $mediaMatches[]=$media;
+            }
+            if (count($mediaMatches)!==1) continue;
+            $media=$mediaMatches[0];
+            try {
+                $this->verifyChecksumCandidate($media,$file,['application/pdf','application/x-pdf'],'PDF',$itemId,$filename);
+            } catch (\RuntimeException $e) {
+                continue;
+            }
+            $evidenceValues=[
+                $filename,$remoteId,(int)$file['id'],(int)$file['size'],
+                strtolower($file['authentication']),$itemId,$mediaId,strtolower($media->sha256())
+            ];
+            if ($requireUrlIdentity) $evidenceValues[]=$sourceInfo['identity'];
+            $evidence=hash('sha256',json_encode($evidenceValues,JSON_THROW_ON_ERROR));
+            $matches[]=[
+                'item'=>$item,
+                'media'=>$media,
+                'remote_item_id'=>$remoteId,
+                'method'=>$requireUrlIdentity?'Exact Classic PDF URL and legacy MD5 with verified local SHA-256':'Verified Classic PDF original_filename, legacy MD5 and local SHA-256',
+                'evidence_fingerprint'=>$evidence,
+            ];
         }
         if (count($matches)>1) {
             throw new MediaResolutionException(
@@ -2120,7 +2514,7 @@ class IndexController extends AbstractActionController
         }
         return $matches[0];
     }
-    private function resolvePdfBySource($host,$pdfUrl,$source,$viewerUrl=null,$expectedRemoteItemId=null,$fallbackFilename=null)
+    private function resolvePdfBySource($host,$pdfUrl,$source,$viewerUrl=null,$expectedRemoteItemId=null,$fallbackFilename=null,$requireUrlIdentity=false)
     {
         $sourceInfo=self::describePdfSourceUrl($pdfUrl);
         if (!$sourceInfo['valid']) throw new MediaResolutionException('Missing PDF media: the embedded source is not a validated HTTPS PDF URL.','missing',0,[],'pdf');
@@ -2147,7 +2541,7 @@ class IndexController extends AbstractActionController
         if (!$candidates) {
             if ($viewerInfo===null) {
                 try {
-                    return $this->resolvePdfByFilenameAndChecksum($host,$source,$sourceInfo['identity'],$expectedRemoteItemId,$fallbackFilename);
+                    return $this->resolvePdfByFilenameAndChecksum($host,$source,$sourceInfo['identity'],$expectedRemoteItemId,$fallbackFilename,$requireUrlIdentity);
                 } catch (MediaResolutionException $e) {
                     if ($e->status==='missing' && $e->mediaType==='pdf') {
                         // Continue to the existing filename/object fallback below when it is applicable.
@@ -2544,6 +2938,30 @@ class IndexController extends AbstractActionController
         elseif (isset($parts['scheme'])) $result.='//';
         return $result.($parts['path']??'');
     }
+    private static function diagnosticQuery(array $parts): string
+    {
+        $host=strtolower((string)($parts['host']??''));
+        $path=(string)($parts['path']??'');
+        $youtubeHost=in_array($host,['youtube.com','www.youtube.com','m.youtube.com','youtu.be'],true);
+        $youtubePath=$host==='youtu.be'
+            ? preg_match('~^/[A-Za-z0-9_-]+/?$~D',$path)===1
+            : in_array($path,['/watch','/playlist'],true)
+                || preg_match('~^/(?:shorts|embed|live)/[A-Za-z0-9_-]+/?$~D',$path)===1;
+        if (!$youtubeHost || !$youtubePath || isset($parts['port']) && (int)$parts['port']!==443) return '';
+        $allowed=['v','t','start','end','list','index','start_radio','rv','playlist','time_continue'];
+        $pairs=[]; $seen=[];
+        foreach (explode('&',(string)($parts['query']??'')) as $pair) {
+            if ($pair==='' || strlen($pair)>1024) continue;
+            [$key,$value]=array_pad(explode('=',$pair,2),2,'');
+            $name=strtolower(rawurldecode(str_replace('+',' ',$key)));
+            $decodedValue=rawurldecode(str_replace('+',' ',$value));
+            if (!in_array($name,$allowed,true) || isset($seen[$name])
+                || strlen($decodedValue)>256 || preg_match('~[\x00-\x1f\x7f]~',$decodedValue)) continue;
+            $seen[$name]=true;
+            $pairs[]=$pair;
+        }
+        return implode('&',$pairs);
+    }
     private static function diagnosticUrl($url)
     {
         if (!is_string($url) || $url==='') return '';
@@ -2553,7 +2971,8 @@ class IndexController extends AbstractActionController
         if (isset($parts['scheme'])) $result.=$parts['scheme'].':';
         if (isset($parts['host'])) $result.='//'.$parts['host'].(isset($parts['port'])?':'.$parts['port']:'');
         elseif (isset($parts['scheme'])) $result.='//';
-        return $result.($parts['path']??'');
+        $query=self::diagnosticQuery($parts);
+        return $result.($parts['path']??'').($query!==''?'?'.$query:'');
     }
     private static function diagnosticHtml($html)
     {
@@ -2875,7 +3294,15 @@ class IndexController extends AbstractActionController
         foreach ($xp->query($query,$root) as $caption) {
             $text=html_entity_decode((string)$caption->textContent,ENT_QUOTES|ENT_HTML5,'UTF-8');
             $text=preg_replace('/[\s\x{00a0}\x{00ad}\x{2007}\x{202f}\x{200b}\x{2060}\x{feff}]+/u','',$text);
-            if ($text!=='') $containers[]=$caption;
+            if ($text==='') continue;
+            $nested=false;
+            foreach ($xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]',$caption) as $nestedCaption) {
+                if ($nestedCaption=== $caption) continue;
+                $nestedText=html_entity_decode((string)$nestedCaption->textContent,ENT_QUOTES|ENT_HTML5,'UTF-8');
+                $nestedText=preg_replace('/[\s\x{00a0}\x{00ad}\x{2007}\x{202f}\x{200b}\x{2060}\x{feff}]+/u','',$nestedText);
+                if ($nestedText!=='') { $nested=true; break; }
+            }
+            if (!$nested) $containers[]=$caption;
         }
         return $containers;
     }
@@ -3278,7 +3705,7 @@ class IndexController extends AbstractActionController
     private static function sourceRequest($host,$path,$ip,$timeoutMs=null)
     {
         $ch=curl_init('https://'.$host.$path); $body=''; $location=null; $retryAfter=null; $responseStatus=0; $headerBytes=0; $headersTooLarge=false;
-        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.7',
+        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.8',
             CURLOPT_HEADERFUNCTION=>function($ch,$header) use (&$location,&$retryAfter,&$responseStatus,&$headerBytes,&$headersTooLarge) {
                 $headerBytes+=strlen($header);
                 if ($headerBytes>65536) { $headersTooLarge=true; return 0; }

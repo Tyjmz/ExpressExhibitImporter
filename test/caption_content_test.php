@@ -100,6 +100,17 @@ $crlfPlan=captionPlan($crlfController,$crlfPreview);
 $crlfTexts=array_values(array_filter($crlfPlan['blocks'],fn($block)=>$block['o:layout']==='html'));
 captionCheck(str_contains(end($crlfTexts)['o:data']['html'],'id="'.$fragment[1].'"'),'standalone empty fragment destinations are retained with CRLF fixture line endings');
 
+$youtubeFixture=file_get_contents(__DIR__.'/fixtures/youtube-caption.html');
+[$controller,$preview]=captionPreview($youtubeFixture);
+$youtubePlan=captionPlan($controller,$preview);
+$youtubeCaption=$youtubePlan['blocks'][1]['o:attachment'][0]['o:caption'];
+$youtubeHref='https://www.youtube.com/watch?v=video123&amp;list=playlist456&amp;t=42s';
+captionCheck(str_contains($preview['blocks'][0]['attachments'][0]['diagnostic_caption'],'href="'.$youtubeHref.'"'),'preflight diagnostics retain allowlisted YouTube playback parameters');
+captionCheck(str_contains($youtubeCaption,'href="'.$youtubeHref.'"'),'the planned attachment caption retains YouTube playback parameters before Omeka purification');
+$diagnosticUrl=new ReflectionMethod(IndexController::class,'diagnosticUrl');
+captionCheck($diagnosticUrl->invoke(null,'https://www.youtube.com/watch?v=video123&access_token=synthetic-secret')==='https://www.youtube.com/watch?v=video123','preflight diagnostics omit non-allowlisted YouTube query values');
+captionCheck($diagnosticUrl->invoke(null,'https://example.org/reference?chapter=2')==='https://example.org/reference','preflight diagnostics continue to omit other query strings');
+
 $unsafe=captionPage(imageAnchor().'<div class="slide-meta"><div class="exhibit-item-caption"><p onclick="evil()">Text <a href="javascript:alert(1)">bad</a> <strong style="color:red">safe</strong><script>alert(1)</script><iframe src="https://evil.example"></iframe></p></div></div>');
 [$controller,$preview]=captionPreview($unsafe);
 $plan=captionPlan($controller,$preview);
