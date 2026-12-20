@@ -104,6 +104,17 @@ $audioController->records=[[
 ]];
 $audioResolution=(new ReflectionMethod(IndexController::class,'resolveAudioBySource'))->invoke($audioController,'rnp.omeka.net',$signedMadley,'https://rnp.omeka.net','Madley_Tolowa.mp3');
 nwCheck((int)$audioResolution['media']->id()===4151,'live signed CloudFront MP3 resolves by exact Classic file identity, ownership and size');
+$audioController->html=file_get_contents(__DIR__.'/fixtures/nw-madley-audio.html');
+$audioPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($audioController,'example.omeka.net','/exhibits/show/synthetic/madley','https://example.omeka.net');
+$audioPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($audioController,$audioPreview);
+$audioMediaBlocks=array_values(array_filter($audioPlan['blocks'],fn($block)=>$block['o:layout']==='media'));
+nwCheck(
+    $audioMediaBlocks[0]['o:attachment'][0]['o:item']['o:id']===4147
+        && $audioMediaBlocks[0]['o:attachment'][0]['o:media']['o:id']===4151
+        && !str_contains(json_encode($audioPlan),'d1y502jg6fpugt.cloudfront.net')
+        && !str_contains(json_encode($audioPlan),'SYNTHETIC'),
+    'audio plan uses the selected local media and caption without persisting an expiring source CDN URL'
+);
 
 [$emptyController,$emptyPreview]=nwPreview('nw-empty-definition.html');
 nwCheck($emptyPreview['empty_source'],'sanitized definition fixture is detected as structurally empty');

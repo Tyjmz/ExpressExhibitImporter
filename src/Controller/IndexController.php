@@ -630,6 +630,9 @@ class IndexController extends AbstractActionController
             foreach ($previewObjects as $object) {
                 if ($object->parentNode) $object->parentNode->replaceChild($previewDoc->createComment('Object content omitted'),$object);
             }
+            foreach (iterator_to_array((new \DOMXPath($previewDoc))->query('.//audio',$previewNode)) as $audio) {
+                if ($audio->parentNode) $audio->parentNode->removeChild($audio);
+            }
             $imageFallbacks=$this->replaceNarrativeImages($previewNode,$host,true);
             $b['external_images']=$imageFallbacks['external'];
             $b['html']=substr($previewDoc->saveHTML($previewNode),0,100000);
@@ -1248,12 +1251,23 @@ class IndexController extends AbstractActionController
                     $resolvedMedia=$this->resolveMapMedia($host,$location['item_id'],$location['src'],$item);
                     $media=$resolvedMedia['media'];
                     $caption=$this->validatedMapCaption($location['caption']);
-                    $mapMarkers[]=['title'=>$location['title'],'latitude'=>$location['lat'],'longitude'=>$location['lng'],'caption'=>$caption];
+                    $mapMarkers[]=[
+                        'title'=>$location['title'],
+                        'latitude'=>$location['lat'],
+                        'longitude'=>$location['lng'],
+                        'caption'=>$caption,
+                        'media_type'=>$resolvedMedia['type']??'image',
+                        'document_url'=>$resolvedMedia['document_url']??null,
+                    ];
                     $number=count($mapMarkers);
                     $attachmentCaption='<p>'.$number.'. '.htmlspecialchars($location['title'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'</p>';
-                    if ($location['alt']!=='') $attachmentCaption.='<p>Image description: '.htmlspecialchars($location['alt'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'</p>';
+                    if (($resolvedMedia['type']??'image')==='pdf') {
+                        $attachmentCaption.='<p>Verified archival document.</p>';
+                    } elseif ($location['alt']!=='') {
+                        $attachmentCaption.='<p>Image description: '.htmlspecialchars($location['alt'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'</p>';
+                    }
                     $mapAttachments[]=['o:item'=>['o:id'=>(int)$item->id()],'o:media'=>['o:id'=>(int)$media->id()],'o:caption'=>$this->validatedMapCaption($attachmentCaption.$caption)];
-                    $mapResolutions[]=['remote_item_id'=>$location['item_id'],'remote_file_id'=>$resolvedMedia['remote_file_id'],'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'title'=>$location['title'],'latitude'=>$location['lat'],'longitude'=>$location['lng']];
+                    $mapResolutions[]=['type'=>$resolvedMedia['type']??'image','remote_item_id'=>$location['item_id'],'remote_file_id'=>$resolvedMedia['remote_file_id'],'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'title'=>$location['title'],'latitude'=>$location['lat'],'longitude'=>$location['lng'],'method'=>$resolvedMedia['method']];
                     if (isset($resolvedMedia['evidence_fingerprint'])) $mapResolutions[count($mapResolutions)-1]['evidence_fingerprint']=$resolvedMedia['evidence_fingerprint'];
                     $this->lastMapResolutions=$mapResolutions;
                 }
@@ -1263,11 +1277,11 @@ class IndexController extends AbstractActionController
                     $mapListBlock=['o:layout'=>'html','o:data'=>['html'=>$this->mapLocationList($mapMarkers,$mappingAvailable)]];
                     $mapMediaBlock=['o:layout'=>'media','o:data'=>['layout'=>'','media_display'=>'thumbnail','thumbnail_type'=>'square','show_title_option'=>'item_title'],'o:attachment'=>$mapAttachments];
                     $warnings[]=$mappingAvailable
-                        ? 'Map block '.($blockIndex+1).' uses Mapping 2.4.1 and its configured basemap. Popups contain text only; photographs, links and captions are in the accompanying location list and media block.'
-                        : 'Mapping 2.4.1 is unavailable or unsupported. Map block '.($blockIndex+1).' will be imported as a static location list and photographs without interactivity.';
-                    $warnings[]='Map locations with the same coordinates may overlap. The ordered location list and photographs remain available if tiles or Mapping are unavailable.';
+                        ? 'Map block '.($blockIndex+1).' uses Mapping 2.4.1 and its configured basemap. Popups contain text only; verified media, links and captions are in the accompanying location list and media block.'
+                        : 'Mapping 2.4.1 is unavailable or unsupported. Map block '.($blockIndex+1).' will be imported as a static location list and verified media without interactivity.';
+                    $warnings[]='Map locations with the same coordinates may overlap. The ordered location list and verified media remain available if tiles or Mapping are unavailable.';
                     if ($mappingAvailable) $warnings[]="Mapping's fit-all-features control does not include these overlay locations. The initial view is fitted to their bounds.";
-                    $warnings[]="If a selected local map photograph is later removed, Omeka may display its item's primary media instead; review attachments after media changes.";
+                    $warnings[]="If selected local map media are later removed, Omeka may display an item's primary media instead; review attachments after media changes.";
                 }
             }
             $imageAttachments=array_filter($b['attachments'],fn($attachment)=>($attachment['type']??'image')==='image');
@@ -1472,11 +1486,15 @@ class IndexController extends AbstractActionController
     private function mapLocationList(array $markers,bool $mappingAvailable): string
     {
         $notice=$mappingAvailable
-            ? 'The interactive map requires the Mapping module. If the map or its tiles are unavailable, use the locations and photographs below.'
-            : 'Interactive map unavailable during import: Mapping 2.4.1 was unavailable or unsupported. The locations and photographs are provided below as a static alternative.';
-        $html='<p>'.$notice.'</p><p>Locations in source order; photographs and local item links follow in the same order:</p><ol>';
+            ? 'The interactive map requires the Mapping module. If the map or its tiles are unavailable, use the locations and verified media below.'
+            : 'Interactive map unavailable during import: Mapping 2.4.1 was unavailable or unsupported. The locations and verified media are provided below as a static alternative.';
+        $html='<p>'.$notice.'</p><p>Locations in source order; verified media and local document links follow in the same order:</p><ol>';
         foreach ($markers as $marker) {
-            $html.='<li>'.htmlspecialchars($marker['title'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').' (latitude '.$marker['latitude'].', longitude '.$marker['longitude'].')</li>';
+            $html.='<li>'.htmlspecialchars($marker['title'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').' (latitude '.$marker['latitude'].', longitude '.$marker['longitude'].')';
+            if (($marker['media_type']??'image')==='pdf' && is_string($marker['document_url']??null)) {
+                $html.=' — <a href="'.htmlspecialchars($marker['document_url'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'">Open verified local document</a>';
+            }
+            $html.='</li>';
         }
         $html.='</ol>';
         if (!$this->purifier) return $html;
@@ -1489,8 +1507,10 @@ class IndexController extends AbstractActionController
             if ($lists->length!==1) return null;
             $items=$xp->query('./li',$lists->item(0));
             $texts=[];
+            $links=[];
             foreach ($items as $item) $texts[]=trim($item->textContent);
-            return [trim($doc->getElementsByTagName('div')->item(0)->textContent),$texts];
+            foreach ($xp->query('//ol/li/a[@href]') as $link) $links[]=$link->getAttribute('href');
+            return [trim($doc->getElementsByTagName('div')->item(0)->textContent),$texts,$links];
         };
         $before=$extract($html);
         if ($before===null || $before!==$extract($purified)) throw new \RuntimeException('The configured HTML purifier cannot preserve the accessible map location list.');
@@ -1737,6 +1757,11 @@ class IndexController extends AbstractActionController
             throw new MediaResolutionException(ucfirst($status).' '.$mediaLabel.': the thumbnail must match exactly one Classic file.',$status,$localItemId);
         }
         $file=$matches[0];
+        if (in_array(strtolower((string)($file['mime_type']??'')),['application/pdf','application/x-pdf'],true)) {
+            $result=$this->resolveMapPdfByChecksum($host,$remoteItemId,$item,$media,$files,$file);
+            $this->imageChecksumCache[$cacheKey]=$result;
+            return $result;
+        }
         if (!isset($file['mime_type']) || !is_string($file['mime_type']) || !str_starts_with(strtolower($file['mime_type']),'image/')) {
             throw new MediaResolutionException('Missing '.$mediaLabel.': the Classic file is not a verified image.','missing',$localItemId);
         }
@@ -1791,6 +1816,105 @@ class IndexController extends AbstractActionController
             throw new MediaResolutionException('Missing '.$mediaLabel.': the verified local image has no thumbnail.','missing',$localItemId,[(int)$candidates[0]->id()]);
         }
         return ['media'=>$candidates[0],'remote_file_id'=>(int)$file['id'],'method'=>'Exact Classic thumbnail and local original URL'];
+    }
+    private function resolveMapPdfByChecksum($host,$remoteItemId,$item,array $media,array $files,array $file): array
+    {
+        $itemId=(int)$item->id();
+        $filename=$file['original_filename']??null;
+        if (!self::validPdfFilename($filename) || !isset($file['id']) || !is_numeric($file['id']) || (int)$file['id']<1) {
+            throw new MediaResolutionException('Missing map media: the matching Classic PDF has no valid archival filename.','missing',$itemId,[],'pdf');
+        }
+        $originals=[];
+        foreach (self::fileUrlValues($file['file_urls']['original']??null) as $url) {
+            $identity=self::describePdfSourceUrl($url);
+            if (!$identity['valid']) throw new \RuntimeException('Map PDF checksum candidate has an invalid Classic original URL.');
+            $originals[$identity['identity']]=true;
+        }
+        if (count($originals)!==1) throw new MediaResolutionException('Ambiguous map media: the Classic PDF has missing or ambiguous original URLs.','ambiguous',$itemId,[],'pdf');
+        $original=array_key_first($originals);
+        $matchingIds=0;
+        $matchingNames=0;
+        foreach ($files as $record) {
+            if ((int)($record['id']??0)===(int)$file['id']) ++$matchingIds;
+            if (($record['original_filename']??null)===$filename) ++$matchingNames;
+        }
+        if ($matchingIds!==1 || $matchingNames!==1) {
+            throw new MediaResolutionException('Ambiguous map media: Classic PDF identity or archival filename is not unique.','ambiguous',$itemId,[],'pdf');
+        }
+        $source='https://'.$host;
+        $mappings=$this->db->fetchAllAssociative(
+            'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
+            [$itemId,$source.'/api',$source.'/api/','item']
+        );
+        if (count($mappings)!==1 || !isset($mappings[0]['remote_id']) || (string)$mappings[0]['remote_id']!==(string)$remoteItemId) {
+            throw new \RuntimeException('Map PDF checksum candidate has missing or ambiguous source-specific item mappings.');
+        }
+        $owners=$this->db->fetchAllAssociative(
+            'SELECT DISTINCT r.item_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.endpoint IN (?, ?) AND r.remote_type = ? AND r.remote_id = ?',
+            [$source.'/api',$source.'/api/','item',$remoteItemId]
+        );
+        if (count($owners)!==1 || !isset($owners[0]['item_id']) || (string)$owners[0]['item_id']!==(string)$itemId) {
+            throw new \RuntimeException('Map PDF checksum candidate has a missing or ambiguous reverse item mapping.');
+        }
+        $candidates=[];
+        foreach ($media as $localMedia) {
+            if (!method_exists($localMedia,'source') || !method_exists($localMedia,'mediaType')
+                || !in_array(strtolower((string)$localMedia->mediaType()),['application/pdf','application/x-pdf'],true)) continue;
+            $localSource=(string)$localMedia->source();
+            $localIdentity=self::describePdfSourceUrl($localSource);
+            if ($localSource===$filename || $localIdentity['valid'] && $localIdentity['identity']===$original) {
+                $candidates[]=$localMedia;
+            }
+        }
+        if (!$candidates) throw new MediaResolutionException('Missing map media: no item-owned local PDF matches the verified Classic document.','missing',$itemId,[],'pdf');
+        if (count($candidates)>8) throw new \RuntimeException('PDF checksum fallback exceeded its local candidate limit.');
+        $verified=[];
+        $candidateErrors=[];
+        $this->pdfFallbackActive=true;
+        try {
+            foreach ($candidates as $candidate) {
+                try {
+                    $localSource=(string)$candidate->source();
+                    $allowedSources=$localSource===$filename?[]:[$localSource];
+                    $this->verifyChecksumCandidate($candidate,$file,['application/pdf','application/x-pdf'],'PDF',$itemId,$filename,$allowedSources);
+                    $verified[]=$candidate;
+                } catch (\RuntimeException $e) {
+                    $candidateErrors[]=$e;
+                }
+            }
+        } finally {
+            $this->pdfFallbackActive=false;
+        }
+        if (count($verified)!==1) {
+            foreach ($candidateErrors as $candidateError) {
+                if (str_contains($candidateError->getMessage(),'file read budget')
+                    || str_contains($candidateError->getMessage(),'30-second')
+                    || str_contains($candidateError->getMessage(),'time limit')) throw $candidateError;
+            }
+            throw new MediaResolutionException(
+                count($verified)>1?'Ambiguous map media: multiple item-owned local PDFs match the Classic checksums.':'Missing map media: Classic PDF MIME, size, MD5 or local SHA-256 verification failed.',
+                count($verified)>1?'ambiguous':'missing',
+                $itemId,
+                array_map(fn($candidate)=>(int)$candidate->id(),$verified),
+                'pdf'
+            );
+        }
+        $evidence=hash('sha256',json_encode([
+            $remoteItemId,(int)$file['id'],$filename,$original,(int)$file['size'],
+            strtolower($file['authentication']),$itemId,(int)$verified[0]->id(),strtolower($verified[0]->sha256()),
+        ],JSON_THROW_ON_ERROR));
+        $documentUrl=method_exists($verified[0],'originalUrl')?self::urlWithoutQuery($verified[0]->originalUrl()):null;
+        if (!is_string($documentUrl) || $documentUrl==='' || !preg_match('~^https?://~i',$documentUrl)) {
+            throw new MediaResolutionException('Missing map media: the verified local PDF has no safe local document URL.','missing',$itemId,[(int)$verified[0]->id()],'pdf');
+        }
+        return [
+            'media'=>$verified[0],
+            'remote_file_id'=>(int)$file['id'],
+            'method'=>'Verified Classic PDF original_filename, legacy MD5 and local SHA-256',
+            'type'=>'pdf',
+            'document_url'=>$documentUrl,
+            'evidence_fingerprint'=>$evidence,
+        ];
     }
     private function verifiedEquivalentMediaCandidates($host,$remoteItemId,$item,array $media,array $files,array $file,$identity,array $candidates): array
     {
@@ -2011,6 +2135,8 @@ class IndexController extends AbstractActionController
         $parts=parse_url($audioUrl);
         if ($parts===false || strtolower($parts['scheme']??'')!=='https' || !isset($parts['host'])
             || isset($parts['user']) || isset($parts['pass']) || isset($parts['port']) || isset($parts['fragment'])
+            || filter_var($parts['host'],FILTER_VALIDATE_IP)!==false
+            || !preg_match('~^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$~iD',$parts['host'])
             || !preg_match('~\.mp3$~iD',rawurldecode($parts['path']??''))) {
             throw new MediaResolutionException('Missing audio media: the source is not a validated HTTPS MP3 URL.','missing',0,[],'audio');
         }
@@ -2154,6 +2280,30 @@ class IndexController extends AbstractActionController
         $urlFilename=is_string($urlPath)?rawurldecode(basename($urlPath)):'';
         if (self::validPdfFilename($urlFilename)) $filenames[$urlFilename]=true;
         if (self::validPdfFilename($filenameHint)) $filenames[$filenameHint]=true;
+        $mappedFiles=[];
+        if ($expectedRemoteItemId!==null) {
+            foreach ($this->remoteFiles($host,$expectedRemoteItemId) as $file) {
+                $signals=[];
+                if (is_string($file['original_filename']??null) && str_contains((string)$file['original_filename'],'://')) $signals[]=(string)$file['original_filename'];
+                array_push($signals,...self::fileUrlValues($file['file_urls']['original']??null));
+                foreach ($signals as $signal) {
+                    $fileIdentity=self::describePdfSourceUrl($signal);
+                    if ($fileIdentity['valid'] && $fileIdentity['identity']===$sourceInfo['identity']) {
+                        $mappedFiles[(int)($file['id']??0)]=$file;
+                        break;
+                    }
+                }
+            }
+            if (count($mappedFiles)>1) throw new MediaResolutionException('Ambiguous PDF media: multiple mapped Classic files match this embedded source URL.','ambiguous',0,[],'pdf');
+            if ($mappedFiles) {
+                $mappedFile=reset($mappedFiles);
+                if (!in_array(strtolower((string)($mappedFile['mime_type']??'')),['application/pdf','application/x-pdf'],true)) {
+                    throw new MediaResolutionException('Unsupported PDF media: the exact mapped Classic file does not have a PDF MIME type.','missing',0,[],'pdf');
+                }
+                $mappedFilename=$mappedFile['original_filename']??null;
+                if (self::validPdfFilename($mappedFilename)) $filenames[$mappedFilename]=true;
+            }
+        }
         if (!$filenames) throw new MediaResolutionException('Missing PDF media: no safe filename metadata is available for fallback.','missing',0,[],'pdf');
         $filenameLookup=[];
         foreach (array_keys($filenames) as $filename) $filenameLookup[strtolower($filename)]=true;

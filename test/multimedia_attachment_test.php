@@ -304,6 +304,7 @@ class ChecksumFixtureMedia extends MultimediaMedia {
     public $language=null;
     public $title=null;
     public function filename() { return $this->fileName; }
+    public function originalUrl() { return 'https://local.example/files/original/'.$this->fileName; }
     public function sha256() { return $this->hash; }
     public function size() { return $this->length; }
     public function hasOriginal() { return $this->original; }
@@ -1396,6 +1397,36 @@ try {
     $checksumByFilenameResult=$checksumByFilename->invoke($narrowedByFilename,'example.omeka.net','https://storage.example.invalid/archive/files/album.pdf','https://example.omeka.net','Synthetic album.pdf');
     multimediaCheck($checksumByFilenameResult['media']->id()===1903,'the second checksum fallback narrows unrelated local PDFs by exact filename and source-specific provenance before applying its limit');
 
+    [$exactMappedFilename,$exactMappedDb,$exactMappedApi,$exactMappedMedia]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $exactMappedFilenameValue='Tolowa_Deeni-Nation.pdf';
+    $exactMappedUrl='https://d1234567890.cloudfront.net/27281/archive/files/98.pdf?X-Amz-Credential=SYNTHETIC&X-Amz-Signature=SYNTHETIC';
+    $exactMappedFilename->recordsByItem[92]=[array_merge(
+        pdfRecord('application/pdf',$exactMappedFilenameValue,$exactMappedUrl,92,98),
+        ['stored'=>true,'size'=>strlen($checksumBytes),'authentication'=>hash('md5',$checksumBytes)]
+    )];
+    $exactMappedDb->candidateMappings[700]=[['remote_id'=>92]];
+    $exactMappedDb->candidateOwners[92]=[['item_id'=>700]];
+    $exactMappedDb->localPdfCandidates=[];
+    for ($index=0;$index<12;$index++) {
+        $exactMappedDb->localPdfCandidates[]=[
+            'media_id'=>$index===11?1903:2200+$index,'item_id'=>700,
+            'source'=>$index===11?$exactMappedFilenameValue:'unrelated-'.$index.'.pdf',
+            'media_type'=>'application/pdf',
+        ];
+    }
+    $exactMappedMedia=new ChecksumFixtureMedia(1903,$exactMappedFilenameValue,$exactMappedApi->items[700],'application/pdf');
+    $exactMappedMedia->fileName='synthetic.pdf';
+    $exactMappedMedia->hash=hash('sha256',$checksumBytes);
+    $exactMappedMedia->length=strlen($checksumBytes);
+    $exactMappedApi->items[700]->setMedia([$exactMappedMedia]);
+    $exactMappedResult=(new ReflectionMethod(IndexController::class,'resolvePdfBySource'))->invoke(
+        $exactMappedFilename,'example.omeka.net',$exactMappedUrl,'https://example.omeka.net',null,92,null
+    );
+    multimediaCheck(
+        (int)$exactMappedResult['media']->id()===1903,
+        'hash-named signed CDN PDF narrows twelve same-item local PDFs by exact mapped Classic filename before candidate-limit enforcement'
+    );
+
     [$preventionFallback,$preventionDb,$preventionApi]=checksumFixtureController($checksumRoot,$checksumBytes);
     $preventionFilename='Prevention-document.pdf';
     $preventionUrl='https://storage.example.invalid/archive/files/prevention-record.pdf';
@@ -1913,6 +1944,46 @@ $productionPdfMedia=array_values(array_filter($productionPdfPlan['blocks'],fn($b
 multimediaCheck(count($productionPdfPreview['blocks'][0]['attachments'])===1,'CloudFront PdfEmbed without an item link is extracted as a PDF attachment');
 multimediaCheck($productionPdfMedia[0]['o:attachment'][0]['o:item']['o:id']===4244 && $productionPdfMedia[0]['o:attachment'][0]['o:media']['o:id']===4249,'CloudFront PDF source resolves to the mapped local item and media by provenance and checksum');
 multimediaCheck(str_contains($productionPdfPlan['media_resolutions'][0]['method'],'MD5') && str_contains($productionPdfPlan['media_resolutions'][0]['method'],'SHA-256'),'filename-backed PDF resolution reports verified legacy MD5 and local SHA-256 evidence');
+
+$mapPdfBytes="%PDF-1.4\nVerified map document fixture.\n%%EOF\n";
+if (file_put_contents($pdfRoot.'/original/map-document.pdf',$mapPdfBytes)!==strlen($mapPdfBytes)) throw new RuntimeException('Cannot create map-document checksum fixture.');
+[$mapPdfController,,$mapPdfApi]=syntheticMapGallery(1,1);
+$mapPdfItem=$mapPdfApi->items[5001];
+$mapPdfFilename='Bloody-Island-Media-Coverage.pdf';
+$mapPdfMedia=new ChecksumFixtureMedia(5445,$mapPdfFilename,$mapPdfItem,'application/pdf');
+$mapPdfMedia->fileName='map-document.pdf';
+$mapPdfMedia->hash=hash('sha256',$mapPdfBytes);
+$mapPdfMedia->length=strlen($mapPdfBytes);
+$mapPdfItem->setMedia([$mapPdfMedia]);
+$mapPdfDb=(new ReflectionProperty(IndexController::class,'db'))->getValue($mapPdfController);
+$mapPdfDb->pdfMappingsById=[5001=>[['remote_id'=>1001]]];
+$mapPdfUrl='https://d1234567890.cloudfront.net/27281/archive/files/25.pdf?X-Amz-Credential=SYNTHETIC&X-Amz-Signature=SYNTHETIC';
+$mapPdfThumbnail='https://example.omeka.net/files/square_thumbnails/synthetic-1001.jpg';
+$mapPdfController->recordsByItem[1001]=[[
+    'id'=>25,'item'=>['id'=>1001],'mime_type'=>'application/pdf','original_filename'=>$mapPdfFilename,
+    'stored'=>true,'size'=>strlen($mapPdfBytes),'authentication'=>hash('md5',$mapPdfBytes),
+    'file_urls'=>['thumbnail'=>$mapPdfThumbnail,'original'=>$mapPdfUrl],
+]];
+(new ReflectionProperty(IndexController::class,'fileStore'))->setValue($mapPdfController,new \Omeka\File\Store\Local($pdfRoot));
+$mapPdfPlan=syntheticMapPlan($mapPdfController);
+$mapPdfMediaBlocks=array_values(array_filter($mapPdfPlan['blocks'],fn($block)=>$block['o:layout']==='media'));
+$mapPdfList=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$mapPdfPlan['blocks']));
+$mapPdfFeatures=json_decode(array_values(array_filter($mapPdfPlan['blocks'],fn($block)=>$block['o:layout']==='mappingMap'))[0]['o:data']['overlays'][0]['geojson'],true,16,JSON_THROW_ON_ERROR)['features'];
+multimediaCheck(
+    $mapPdfPlan['map_resolutions'][0]['type']==='pdf'
+        && $mapPdfPlan['map_resolutions'][0]['remote_item_id']===1001
+        && $mapPdfPlan['map_resolutions'][0]['remote_file_id']===25
+        && $mapPdfPlan['map_resolutions'][0]['media_id']===5445
+        && $mapPdfFeatures[0]['properties']['title']==='Marker 1'
+        && $mapPdfFeatures[0]['geometry']['coordinates']===[-120,40]
+        && str_contains($mapPdfFeatures[0]['properties']['caption'],'Marker caption 1')
+        && str_contains($mapPdfList,'Open verified local document')
+        && str_contains($mapPdfList,'https://local.example/files/original/map-document.pdf')
+        && $mapPdfMediaBlocks[0]['o:attachment'][0]['o:item']['o:id']===5001
+        && $mapPdfMediaBlocks[0]['o:attachment'][0]['o:media']['o:id']===5445
+        && !str_contains(json_encode($mapPdfPlan),'d1234567890.cloudfront.net'),
+    'PDF-backed map marker preserves its title, coordinates, local item/media link and verified local document URL without retaining CDN URLs'
+);
 
 $imageRoot=tempnam(sys_get_temp_dir(),'eei-prod-image-');
 if ($imageRoot===false || !unlink($imageRoot) || !mkdir($imageRoot) || !mkdir($imageRoot.'/original')) throw new RuntimeException('Cannot create isolated production-image checksum fixture.');
