@@ -675,6 +675,9 @@ class IndexController extends AbstractActionController
                         if (!empty($pdf['viewer']) && preg_match('~^(?:[a-z][a-z0-9+.-]*:|//)~i',$title)) {
                             $historical=self::describePdfSourceUrl($title);
                             $attachment['historical_source']=$historical['valid']?$historical['identity']:null;
+                        } elseif (self::validPdfFilename($title)) {
+                            $attachment['fallback_filename']=$title;
+                            $attachment['require_pdf_url_identity']=true;
                         }
                         $b['attachments'][]=$attachment;
                     } else {
@@ -1308,7 +1311,7 @@ class IndexController extends AbstractActionController
                     $item=$resolution['item'];
                     $remoteItemId=$resolution['remote_item_id'];
                 } elseif (($a['type']??'image')==='pdf' && ($a['id']===null || isset($a['historical_source']))) {
-                    $resolution=$this->resolvePdfBySource($host,$a['historical_source']??$a['src']??'',$sourceRoot,isset($a['historical_source'])?$a['src']:null,$a['id'],$a['fallback_filename']??null);
+                    $resolution=$this->resolvePdfBySource($host,$a['historical_source']??$a['src']??'',$sourceRoot,isset($a['historical_source'])?$a['src']:null,$a['id'],$a['fallback_filename']??null,$a['require_pdf_url_identity']??false);
                     $item=$resolution['item'];
                     $remoteItemId=$resolution['remote_item_id'];
                 } else {
@@ -2267,7 +2270,17 @@ class IndexController extends AbstractActionController
         }
         return ['media'=>$localMatches[0],'method'=>'Exact embedded PDF URL match via Classic file metadata'];
     }
-    private function resolvePdfByFilenameAndChecksum($host,$source,$identity,$expectedRemoteItemId=null,$filenameHint=null)
+    private function resolvePdfByFilenameAndChecksum($host,$source,$identity,$expectedRemoteItemId=null,$filenameHint=null,$requireUrlIdentity=false)
+    {
+        $previousActive=$this->pdfFallbackActive;
+        $this->pdfFallbackActive=true;
+        try {
+            return $this->resolvePdfByFilenameAndChecksumBounded($host,$source,$identity,$expectedRemoteItemId,$filenameHint,$requireUrlIdentity);
+        } finally {
+            $this->pdfFallbackActive=$previousActive;
+        }
+    }
+    private function resolvePdfByFilenameAndChecksumBounded($host,$source,$identity,$expectedRemoteItemId=null,$filenameHint=null,$requireUrlIdentity=false)
     {
         $this->checkPdfFallbackBudget();
         if (!$this->fileStore instanceof \Omeka\File\Store\Local) {
@@ -2391,86 +2404,95 @@ class IndexController extends AbstractActionController
             throw new \RuntimeException('PDF checksum fallback exceeded its local candidate limit.');
         }
         $matches=[];
-        $this->pdfFallbackActive=true;
-        try {
-            foreach ($candidates as $candidate) {
-                $this->checkPdfFallbackBudget();
-                $itemId=(int)$candidate['item_id'];
-                $mediaId=(int)$candidate['media_id'];
-                $filename=$candidate['filename'];
-                $mappings=$this->db->fetchAllAssociative(
-                    'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
-                    [$itemId,$source.'/api',$source.'/api/','item']
-                );
-                $remoteIds=[];
-                foreach ($mappings as $mapping) {
-                    if (!isset($mapping['remote_id']) || !ctype_digit((string)$mapping['remote_id']) || (int)$mapping['remote_id']<1 || (int)$mapping['remote_id']>2147483647) {
-                        throw new \RuntimeException('PDF filename/checksum candidate has an invalid source mapping.');
-                    }
-                    $remoteIds[(int)$mapping['remote_id']]=true;
+        foreach ($candidates as $candidate) {
+            $this->checkPdfFallbackBudget();
+            $itemId=(int)$candidate['item_id'];
+            $mediaId=(int)$candidate['media_id'];
+            $filename=$candidate['filename'];
+            $mappings=$this->db->fetchAllAssociative(
+                'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
+                [$itemId,$source.'/api',$source.'/api/','item']
+            );
+            $remoteIds=[];
+            foreach ($mappings as $mapping) {
+                if (!isset($mapping['remote_id']) || !ctype_digit((string)$mapping['remote_id']) || (int)$mapping['remote_id']<1 || (int)$mapping['remote_id']>2147483647) {
+                    throw new \RuntimeException('PDF filename/checksum candidate has an invalid source mapping.');
                 }
-                if (count($remoteIds)!==1) continue;
-                $remoteId=(int)array_key_first($remoteIds);
-                if ($expectedRemoteItemId!==null && $remoteId!==$expectedRemoteItemId) continue;
-                $owners=$this->db->fetchAllAssociative(
-                    'SELECT DISTINCT r.item_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.endpoint IN (?, ?) AND r.remote_type = ? AND r.remote_id = ?',
-                    [$source.'/api',$source.'/api/','item',$remoteId]
-                );
-                if (count($owners)!==1 || !isset($owners[0]['item_id']) || (string)$owners[0]['item_id']!==(string)$itemId) {
-                    throw new \RuntimeException('PDF filename/checksum candidate has missing or ambiguous reverse item ownership.');
-                }
-                $files=$this->remoteFiles($host,$remoteId);
-                $fileMatches=[];
-                $identityMatches=[];
-                foreach ($files as $file) {
-                    $exactIdentity=false;
-                    $signals=[];
-                    if (is_string($file['original_filename']??null) && str_contains((string)$file['original_filename'],'://')) $signals[]=(string)$file['original_filename'];
-                    array_push($signals,...self::fileUrlValues($file['file_urls']['original']??null));
-                    foreach ($signals as $signal) {
-                        $fileIdentity=self::describePdfSourceUrl($signal);
-                        if ($fileIdentity['valid'] && $fileIdentity['identity']===$sourceInfo['identity']) {
-                            $exactIdentity=true;
-                            break;
-                        }
-                    }
-                    if ($exactIdentity) $identityMatches[]=$file;
-                    elseif (($file['original_filename']??null)===$filename) $fileMatches[]=$file;
-                }
-                if ($identityMatches) {
-                    $fileMatches=$identityMatches;
-                }
-                if (count($fileMatches)>1) continue;
-                if (!$fileMatches) continue;
-                $file=$fileMatches[0];
-                $item=$this->api->read('items',$itemId)->getContent();
-                if ((int)$item->id()!==$itemId || !is_iterable($item->media())) continue;
-                $mediaMatches=[];
-                foreach ($item->media() as $media) {
-                    if ((int)$media->id()!==$mediaId) continue;
-                    $mediaMatches[]=$media;
-                }
-                if (count($mediaMatches)!==1) continue;
-                $media=$mediaMatches[0];
-                try {
-                    $this->verifyChecksumCandidate($media,$file,['application/pdf','application/x-pdf'],'PDF',$itemId,$filename);
-                } catch (\RuntimeException $e) {
-                    continue;
-                }
-                $evidence=hash('sha256',json_encode([
-                    $filename,$remoteId,(int)$file['id'],(int)$file['size'],
-                    strtolower($file['authentication']),$itemId,$mediaId,strtolower($media->sha256())
-                ],JSON_THROW_ON_ERROR));
-                $matches[]=[
-                    'item'=>$item,
-                    'media'=>$media,
-                    'remote_item_id'=>$remoteId,
-                    'method'=>'Verified Classic PDF original_filename, legacy MD5 and local SHA-256',
-                    'evidence_fingerprint'=>$evidence,
-                ];
+                $remoteIds[(int)$mapping['remote_id']]=true;
             }
-        } finally {
-            $this->pdfFallbackActive=false;
+            if (count($remoteIds)!==1) continue;
+            $remoteId=(int)array_key_first($remoteIds);
+            if ($expectedRemoteItemId!==null && $remoteId!==$expectedRemoteItemId) continue;
+            $owners=$this->db->fetchAllAssociative(
+                'SELECT DISTINCT r.item_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.endpoint IN (?, ?) AND r.remote_type = ? AND r.remote_id = ?',
+                [$source.'/api',$source.'/api/','item',$remoteId]
+            );
+            if (count($owners)!==1 || !isset($owners[0]['item_id']) || (string)$owners[0]['item_id']!==(string)$itemId) {
+                throw new \RuntimeException('PDF filename/checksum candidate has missing or ambiguous reverse item ownership.');
+            }
+            $files=$this->remoteFiles($host,$remoteId);
+            $fileMatches=[];
+            $identityMatches=[];
+            foreach ($files as $file) {
+                $exactIdentity=false;
+                $signals=[];
+                if (is_string($file['original_filename']??null) && str_contains((string)$file['original_filename'],'://')) $signals[]=(string)$file['original_filename'];
+                array_push($signals,...self::fileUrlValues($file['file_urls']['original']??null));
+                foreach ($signals as $signal) {
+                    $fileIdentity=self::describePdfSourceUrl($signal);
+                    if ($fileIdentity['valid'] && $fileIdentity['identity']===$sourceInfo['identity']) {
+                        $exactIdentity=true;
+                        break;
+                    }
+                }
+                if ($requireUrlIdentity && $exactIdentity) {
+                    $originals=[]; $invalid=false;
+                    foreach (self::fileUrlValues($file['file_urls']['original']??null) as $url) {
+                        $original=self::describePdfSourceUrl($url);
+                        if (!$original['valid']) $invalid=true;
+                        else $originals[$original['identity']]=true;
+                    }
+                    if ($invalid || count($originals)>1) {
+                        throw new MediaResolutionException('Ambiguous PDF media: the Classic file has conflicting or invalid original URL identities.','ambiguous',$itemId,[$mediaId],'pdf');
+                    }
+                    if (!isset($originals[$sourceInfo['identity']])) continue;
+                }
+                if ($exactIdentity) $identityMatches[]=$file;
+                elseif (!$requireUrlIdentity && ($file['original_filename']??null)===$filename) $fileMatches[]=$file;
+            }
+            if ($identityMatches) {
+                $fileMatches=$identityMatches;
+            }
+            if (count($fileMatches)>1) continue;
+            if (!$fileMatches) continue;
+            $file=$fileMatches[0];
+            $item=$this->api->read('items',$itemId)->getContent();
+            if ((int)$item->id()!==$itemId || !is_iterable($item->media())) continue;
+            $mediaMatches=[];
+            foreach ($item->media() as $media) {
+                if ((int)$media->id()!==$mediaId) continue;
+                $mediaMatches[]=$media;
+            }
+            if (count($mediaMatches)!==1) continue;
+            $media=$mediaMatches[0];
+            try {
+                $this->verifyChecksumCandidate($media,$file,['application/pdf','application/x-pdf'],'PDF',$itemId,$filename);
+            } catch (\RuntimeException $e) {
+                continue;
+            }
+            $evidenceValues=[
+                $filename,$remoteId,(int)$file['id'],(int)$file['size'],
+                strtolower($file['authentication']),$itemId,$mediaId,strtolower($media->sha256())
+            ];
+            if ($requireUrlIdentity) $evidenceValues[]=$sourceInfo['identity'];
+            $evidence=hash('sha256',json_encode($evidenceValues,JSON_THROW_ON_ERROR));
+            $matches[]=[
+                'item'=>$item,
+                'media'=>$media,
+                'remote_item_id'=>$remoteId,
+                'method'=>$requireUrlIdentity?'Exact Classic PDF URL and legacy MD5 with verified local SHA-256':'Verified Classic PDF original_filename, legacy MD5 and local SHA-256',
+                'evidence_fingerprint'=>$evidence,
+            ];
         }
         if (count($matches)>1) {
             throw new MediaResolutionException(
@@ -2492,7 +2514,7 @@ class IndexController extends AbstractActionController
         }
         return $matches[0];
     }
-    private function resolvePdfBySource($host,$pdfUrl,$source,$viewerUrl=null,$expectedRemoteItemId=null,$fallbackFilename=null)
+    private function resolvePdfBySource($host,$pdfUrl,$source,$viewerUrl=null,$expectedRemoteItemId=null,$fallbackFilename=null,$requireUrlIdentity=false)
     {
         $sourceInfo=self::describePdfSourceUrl($pdfUrl);
         if (!$sourceInfo['valid']) throw new MediaResolutionException('Missing PDF media: the embedded source is not a validated HTTPS PDF URL.','missing',0,[],'pdf');
@@ -2519,7 +2541,7 @@ class IndexController extends AbstractActionController
         if (!$candidates) {
             if ($viewerInfo===null) {
                 try {
-                    return $this->resolvePdfByFilenameAndChecksum($host,$source,$sourceInfo['identity'],$expectedRemoteItemId,$fallbackFilename);
+                    return $this->resolvePdfByFilenameAndChecksum($host,$source,$sourceInfo['identity'],$expectedRemoteItemId,$fallbackFilename,$requireUrlIdentity);
                 } catch (MediaResolutionException $e) {
                     if ($e->status==='missing' && $e->mediaType==='pdf') {
                         // Continue to the existing filename/object fallback below when it is applicable.

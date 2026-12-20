@@ -324,6 +324,7 @@ class ObjectFixtureApi {
 }
 class ObjectFixtureController extends MultimediaBatchController {
     public $recordsByItem=[];
+    public $simulatePdfRequestBudget=false;
     protected function document($host,$path,&$resolvedPath=null) {
         if ($this->pages) return parent::document($host,$path,$resolvedPath);
         $resolvedPath=$path;
@@ -332,6 +333,9 @@ class ObjectFixtureController extends MultimediaBatchController {
         return $doc;
     }
     protected function fileApiPage($host,$path) {
+        if ($this->simulatePdfRequestBudget && (new ReflectionProperty(IndexController::class,'pdfFallbackActive'))->getValue($this)) {
+            (new ReflectionMethod(IndexController::class,'pdfFallbackRequestBudget'))->invoke($this);
+        }
         $this->queries[]=$path;
         if ($this->rateLimited) throw new \ExpressExhibitImporter\Controller\SourceRateLimitException('HTTP 429');
         if (!preg_match('~^/api/files\?item=(\d+)&page=1&per_page=50$~D',$path,$match) || !isset($this->recordsByItem[(int)$match[1]])) throw new RuntimeException('Unexpected synthetic Files API request.');
@@ -372,6 +376,38 @@ function checksumFixtureController($root,$bytes) {
     $api->items[700]->setMedia([$media]);
     $controller->recordsByItem[42]=[array_merge(pdfRecord('application/pdf',$filename,$pdf,42,901),['stored'=>true,'size'=>strlen($bytes),'authentication'=>hash('md5',$bytes)])];
     (new ReflectionProperty(IndexController::class,'fileStore'))->setValue($controller,new \Omeka\File\Store\Local($root));
+    return [$controller,$db,$api,$media];
+}
+function iframeFilenameFixture($root,$bytes,$fixture,$filename,$remoteId,$fileId,$mediaId,$hash) {
+    [$controller,$db,$api]=checksumFixtureController($root,$bytes);
+    $controller->html=file_get_contents(__DIR__.'/fixtures/'.$fixture);
+    $controller->recordsByItem=[];
+    $db->localPdfCandidates=[];
+    for ($index=0;$index<11;$index++) {
+        $itemId=800+$index; $otherRemoteId=8000+$index; $otherMediaId=1800+$index;
+        $otherName='unrelated-'.$index.'.pdf';
+        $item=new MultimediaItem($itemId);
+        $media=new ChecksumFixtureMedia($otherMediaId,$otherName,$item,'application/pdf');
+        $media->fileName='synthetic.pdf'; $media->hash=hash('sha256',$bytes); $media->length=strlen($bytes);
+        $item->setMedia([$media]); $api->items[$itemId]=$item;
+        $db->localPdfCandidates[]=['media_id'=>$otherMediaId,'item_id'=>$itemId,'source'=>$otherName,'media_type'=>'application/pdf'];
+        $db->candidateMappings[$itemId]=[['remote_id'=>$otherRemoteId]];
+        $db->candidateOwners[$otherRemoteId]=[['item_id'=>$itemId]];
+        $controller->recordsByItem[$otherRemoteId]=[array_merge(
+            pdfRecord('application/pdf',$otherName,'https://d1y502jg6fpugt.cloudfront.net/27281/archive/files/other-'.$index.'.pdf',$otherRemoteId,3000+$index),
+            ['stored'=>true,'size'=>strlen($bytes),'authentication'=>hash('md5',$bytes)]
+        )];
+    }
+    $media=new ChecksumFixtureMedia($mediaId,$filename,$api->items[700],'application/pdf');
+    $media->fileName='synthetic.pdf'; $media->hash=hash('sha256',$bytes); $media->length=strlen($bytes);
+    $api->items[700]->setMedia([$media]);
+    $db->localPdfCandidates[]=['media_id'=>$mediaId,'item_id'=>700,'source'=>$filename,'media_type'=>'application/pdf'];
+    $db->candidateMappings[700]=[['remote_id'=>$remoteId]];
+    $db->candidateOwners[$remoteId]=[['item_id'=>700]];
+    $controller->recordsByItem[$remoteId]=[array_merge(
+        pdfRecord('application/pdf',$filename,'https://d1y502jg6fpugt.cloudfront.net/27281/archive/files/'.$hash.'.pdf?X-Amz-Signature=ROTATED',$remoteId,$fileId),
+        ['stored'=>true,'size'=>strlen($bytes),'authentication'=>hash('md5',$bytes)]
+    )];
     return [$controller,$db,$api,$media];
 }
 function checksumImageRecord($id,$filename,$bytes,$thumbnail,$original,$mime='image/png',$item=42) {
@@ -1296,6 +1332,93 @@ $checksumBytes="%PDF-1.4\nSynthetic checksum fixture.\n%%EOF\n";
 $checksumPath=$checksumRoot.'/original/synthetic.pdf';
 if (file_put_contents($checksumPath,$checksumBytes)!==strlen($checksumBytes)) throw new RuntimeException('Cannot create isolated PDF checksum fixture.');
 try {
+    $iframeCases=[
+        ['nw-prevention-pdf.html','framework of analysis for atrocity crimes_en.pdf',88,95,4269,'8e1b57c98881b8216a247a77b3bc4e16'],
+        ['nw-tolowa-pdf.html',"Tolowa Dee-ni' Nation | Offical website of the Tolowa Dee-ni Nation.pdf",92,98,4271,'b1b57e7f57a8594600313f6b8b293679'],
+    ];
+    foreach ($iframeCases as $case) {
+        [$iframe,$iframeDb]=iframeFilenameFixture($checksumRoot,$checksumBytes,...$case);
+        multimediaCheck(count($iframeDb->localPdfCandidates)===12 && $iframeDb->localPdfCandidates[11]['media_id']===$case[4],$case[0].' target follows eleven mapped PDFs');
+        [$iframePreview,$iframePlan]=multimediaPlan($iframe);
+        $attachment=$iframePreview['blocks'][0]['attachments'][0];
+        multimediaCheck($attachment['id']===null && $attachment['fallback_filename']===$case[1],$case[0].' parser supplies the archival title without an item link');
+        multimediaCheck($iframePlan['media_resolutions'][0]['remote_item_id']===$case[2] && $iframePlan['media_resolutions'][0]['media_id']===$case[4],$case[0].' preflight resolves the exact source-owned PDF beyond the initial nine');
+        multimediaCheck(str_contains($iframePlan['media_resolutions'][0]['method'],'MD5') && str_contains($iframePlan['media_resolutions'][0]['method'],'SHA-256'),$case[0].' verifies the Classic and local checksums');
+        multimediaCheck(!str_contains(json_encode($iframePlan),'SYNTHETIC'),$case[0].' does not expose signed URL credentials');
+
+        [$invalidTitle]=iframeFilenameFixture($checksumRoot,$checksumBytes,...$case);
+        $invalidTitle->html=str_replace($case[1],'../unsafe.pdf',$invalidTitle->html);
+        $invalidPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($invalidTitle,'example.omeka.net','/exhibits/show/synthetic/multimedia','https://example.omeka.net');
+        multimediaCheck(!isset($invalidPreview['blocks'][0]['attachments'][0]['fallback_filename']),$case[0].' rejects unsafe filename titles');
+
+        [$noHint]=iframeFilenameFixture($checksumRoot,$checksumBytes,...$case);
+        $noHint->simulatePdfRequestBudget=true;
+        $noHint->html=str_replace($case[1],'Additional Information',$noHint->html);
+        try {
+            multimediaPlan($noHint);
+            throw new RuntimeException('FAIL: missing filename hint unexpectedly resolved.');
+        } catch (RuntimeException $e) {
+            multimediaCheck(str_contains($e->getMessage(),'source request budget') && count($noHint->queries)===8,$case[0].' target is excluded without the title hint');
+        }
+        [$misleading]=iframeFilenameFixture($checksumRoot,$checksumBytes,...$case);
+        $misleading->html=str_replace($case[1],'unrelated-0.pdf',$misleading->html);
+        multimediaFailure(fn()=>multimediaPlan($misleading),'missing',$case[0].' misleading title cannot select an unrelated same-checksum PDF');
+
+        [$wrongIdentity]=iframeFilenameFixture($checksumRoot,$checksumBytes,...$case);
+        $wrongIdentity->recordsByItem[$case[2]][0]['file_urls']['original']='https://d1y502jg6fpugt.cloudfront.net/27281/archive/files/different.pdf';
+        multimediaFailure(fn()=>multimediaPlan($wrongIdentity),'missing',$case[0].' matching filename and checksum cannot replace URL identity');
+        [$conflictingIdentity]=iframeFilenameFixture($checksumRoot,$checksumBytes,...$case);
+        $conflictingIdentity->recordsByItem[$case[2]][0]['file_urls']['original']=[$conflictingIdentity->recordsByItem[$case[2]][0]['file_urls']['original'],'https://d1y502jg6fpugt.cloudfront.net/27281/archive/files/different.pdf'];
+        multimediaFailure(fn()=>multimediaPlan($conflictingIdentity),'ambiguous',$case[0].' contradictory Classic URL identities block selection');
+        foreach (['mime_type'=>'image/jpeg','size'=>strlen($checksumBytes)+1,'authentication'=>str_repeat('0',32)] as $field=>$badValue) {
+            [$badMetadata]=iframeFilenameFixture($checksumRoot,$checksumBytes,...$case);
+            $badMetadata->recordsByItem[$case[2]][0][$field]=$badValue;
+            try {
+                multimediaPlan($badMetadata);
+                throw new RuntimeException('FAIL: invalid '.$field.' unexpectedly resolved.');
+            } catch (RuntimeException $e) {
+                multimediaCheck(!str_starts_with($e->getMessage(),'FAIL:'),$case[0].' rejects invalid '.$field);
+            }
+            [$badLocalSha,,,$badLocalMedia]=iframeFilenameFixture($checksumRoot,$checksumBytes,...$case);
+            $badLocalMedia->hash=str_repeat('0',64);
+            try {
+                multimediaPlan($badLocalSha);
+                throw new RuntimeException('FAIL: invalid local checksum unexpectedly resolved.');
+            } catch (RuntimeException $e) {
+                multimediaCheck(!str_starts_with($e->getMessage(),'FAIL:'),$case[0].' rejects invalid local SHA-256');
+            }
+            [$badRemoteOwner]=iframeFilenameFixture($checksumRoot,$checksumBytes,...$case);
+            $badRemoteOwner->recordsByItem[$case[2]][0]['item']['id']=$case[2]+1;
+            try {
+                multimediaPlan($badRemoteOwner);
+                throw new RuntimeException('FAIL: invalid Classic parent unexpectedly resolved.');
+            } catch (RuntimeException $e) {
+                multimediaCheck(str_contains($e->getMessage(),'invalid parent item'),$case[0].' rejects an incorrect Classic parent');
+            }
+        }
+        [$badOwner,$badOwnerDb]=iframeFilenameFixture($checksumRoot,$checksumBytes,...$case);
+        $badOwnerDb->candidateOwners[$case[2]]=[['item_id'=>701]];
+        try {
+            multimediaPlan($badOwner);
+            throw new RuntimeException('FAIL: incorrect source-specific ownership unexpectedly resolved.');
+        } catch (RuntimeException $e) {
+            multimediaCheck(str_contains($e->getMessage(),'candidate limit') || str_contains($e->getMessage(),'Missing PDF media'),$case[0].' rejects incorrect source-specific ownership');
+        }
+    }
+
+    [$scanBudget,$scanDb]=iframeFilenameFixture($checksumRoot,$checksumBytes,...$iframeCases[0]);
+    $scanBudget->simulatePdfRequestBudget=true;
+    for ($index=0;$index<9;$index++) {
+        $scanDb->localPdfCandidates[$index]['source']=$iframeCases[0][1];
+    }
+    try {
+        multimediaPlan($scanBudget);
+        throw new RuntimeException('FAIL: broad candidate scan exceeded its request budget.');
+    } catch (RuntimeException $e) {
+        multimediaCheck(str_contains($e->getMessage(),'source request budget') && count($scanBudget->queries)===8,'broad candidate scan is stopped before its ninth Classic API request');
+        multimediaCheck(!(new ReflectionProperty(IndexController::class,'pdfFallbackActive'))->getValue($scanBudget),'PDF request budget state is restored after scan failure');
+    }
+
     $fingerprints=[];
     foreach (["LF"=>"\n","CRLF"=>"\r\n"] as $lineName=>$ending) {
         [$checksumController]=checksumFixtureController($checksumRoot,$checksumBytes);
