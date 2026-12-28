@@ -1,6 +1,6 @@
 <?php $e = fn($v) => $this->escapeHtml($v); $action=$this->url('admin/express-exhibit-importer'); ?>
 <?= $this->pageTitle('Express Exhibit Importer') ?>
-<p>Version 0.0.9.7 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
+<p>Version 0.0.9.8 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
 <form method="get" action="<?= $e($action) ?>">
 <label for="eei-source">Omeka.net source website</label>
 <input id="eei-source" name="source" type="url" required value="<?= $e($source) ?>">
@@ -103,9 +103,21 @@
 <?php endforeach; ?>
 <button>Use selections and rerun preflight</button></form>
 <?php endif; ?>
+<?php $emptyRows=array_values(array_filter($batch['rows'],fn($row)=>!$row['error'] && !empty($row['plan']['requires_empty_page_review']))); ?>
+<?php if ($emptyRows): ?>
+<form method="get" action="<?= $e($action) ?>">
+<input type="hidden" name="source" value="<?= $e($source) ?>"><input type="hidden" name="mode" value="batch"><input type="hidden" name="exhibit" value="<?= $e($path) ?>"><input type="hidden" name="site_id" value="<?= $e($siteId) ?>">
+<fieldset><legend>Genuinely empty source pages</legend>
+<?php foreach ($emptyRows as $row): ?>
+<label><input type="checkbox" name="exclude_empty_pages[<?= $e($row['choice_key']) ?>]" value="yes" <?= (is_array($excludedEmptyPages??null) && ($excludedEmptyPages[$row['choice_key']]??'')==='yes')?'checked':'' ?>> Exclude <?= $e($row['title']) ?> — do not create a title-only page.</label><br>
+<?php endforeach; ?>
+<button>Apply exclusions and rerun preflight</button></fieldset></form>
+<?php endif; ?>
 <?php foreach ($batch['rows'] as $row): ?>
 <section>
 <h3><?= $e($row['title']) ?></h3><a href="<?= $e($row['url']) ?>">Original page</a>
+<?php if (!empty($row['excluded_empty_page'])): ?><p><strong>Explicitly excluded by administrator:</strong> this genuinely empty page will not be created. No title-only page will be preserved.</p>
+<?php endif; ?>
 <?php foreach ($row['external_images']??[] as $image): ?><p>External narrative image not downloaded; accessible text fallback: <?= $e($image['description']) ?></p><?php endforeach; ?>
 <?php foreach ($row['embeds']??[] as $embed): ?><p>External embed: <?= $e($embed['provider']) ?> — <?= $embed['valid']?'validated link fallback':'unsupported; content not imported' ?> — <?= $e($embed['title']) ?><?php if (!$embed['valid']): ?> — <?= $e($embed['reason']) ?><?php endif; ?></p><?php endforeach; ?>
 <?php foreach ($row['standalone_attachments']??[] as $attachment): ?><p>Unresolved <?= $e(strtoupper($attachment['type'])) ?> attachment — <?= $e($attachment['title']) ?> — <?= $e($attachment['reason']) ?></p><?php endforeach; ?>
@@ -117,8 +129,12 @@
 <p><?= $e(strtoupper($row['media_type'] ?? 'media')) ?> <?= $row['media_resolution_status']==='ambiguous'?'has ambiguous media candidates':'has no exact media match' ?><?php if ($row['local_item_id']): ?> — local item <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$row['local_item_id'],'action'=>'show'])) ?>">Local item <?= $e($row['local_item_id']) ?></a><?php endif; ?><?php if ($row['media_candidates']): ?> — candidate media: <?php foreach ($row['media_candidates'] as $candidateId): ?><a href="<?= $e($this->url('admin/id',['controller'=>'media','id'=>$candidateId,'action'=>'show'])) ?>"><?= $e($candidateId) ?></a> <?php endforeach; ?><?php else: ?> — no candidate media IDs<?php endif; ?></p>
 <?php endif; ?>
 <?php else: ?>
+<?php if (!empty($row['excluded_empty_page'])): ?>
+<p><strong>Excluded:</strong> no page will be created.</p>
+<?php else: ?>
 <p>Ready: <?= count($row['plan']['blocks']) ?> blocks; slug <?= $e($row['plan']['slug']) ?></p>
 <?php foreach ($row['plan']['warnings'] as $warning): ?><p><?= $e($warning) ?></p><?php endforeach; ?>
+<?php endif; ?>
 <?php endif; ?>
 <?php foreach ($row['media_resolutions']??[] as $resolution): ?>
 <p><?= $e(strtoupper($resolution['type'] ?? 'image')) ?> — original item <?= $e($resolution['remote_item_id']) ?> → local item <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$resolution['local_item_id'],'action'=>'show'])) ?>"><?= $e($resolution['local_item_id']) ?></a>; selected media <a href="<?= $e($this->url('admin/id',['controller'=>'media','id'=>$resolution['media_id'],'action'=>'show'])) ?>"><?= $e($resolution['media_id']) ?></a> — <?= $e($resolution['method']) ?></p>
@@ -135,6 +151,7 @@
 <?php if ($mode==='batch' && !$batch['blocked']): ?>
 <form method="post" action="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'batch-create','exhibit'=>$path])) ?>">
 <input type="hidden" name="site_id" value="<?= $e($siteId) ?>"><input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($batch['fingerprint']) ?>">
+<?php if (isset($excludedEmptyPages) && is_array($excludedEmptyPages)): foreach ($excludedEmptyPages as $choiceKey=>$choice): ?><input type="hidden" name="exclude_empty_pages[<?= $e($choiceKey) ?>]" value="<?= $e($choice) ?>"><?php endforeach; endif; ?>
 <?php if (is_array($equivalentMediaChoices)): foreach ($equivalentMediaChoices as $choiceKey=>$choices): if (!is_array($choices)) continue; foreach ($choices as $choiceIndex=>$choiceId): ?><input type="hidden" name="equivalent_media_choices[<?= $e($choiceKey) ?>][<?= $e($choiceIndex) ?>]" value="<?= $e($choiceId) ?>"><?php endforeach; endforeach; endif; ?>
 <label><input type="checkbox" name="confirm" value="yes" required> I reviewed all candidate pages and accept sequential creation without automatic rollback.</label>
 <?php if ($batch['requires_embed_review']): ?><label><input type="checkbox" name="review_embeds" value="yes" required> I reviewed every external embed fallback and map or static map fallback, including the basemap and accessible location list.</label><?php endif; ?>

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.9.8 (candidate)
+
+- Preserve validated PDF iframe filename titles as candidate hints, require an unambiguous exact Classic original URL for those hints, and apply the existing request budget during the entire fallback scan. Add parser-to-preflight regressions based on the reported Prevention and Tolowa source evidence; live source and Omeka runtime verification remain outstanding.
+- Narrow hash-named signed CDN PDF attachments using the exact mapped Classic Files API record's archival filename before applying the existing local candidate cap. Verify PDF-backed Mapping markers as owned local documents with Classic MIME, size, MD5, and local SHA-256, retaining text-only map popups and linking the verified local original from the ordered location list. Remove source audio elements and their CDN fallback links from planned HTML so native audio blocks use only the selected local media.
+- Resolve signed CloudFront MP3 attachments through exact Classic file URL/MIME/size/ownership checks while retaining HTTPS and source-API provenance safeguards. Narrow filename-backed PDF checksum fallback candidates by exact validated Classic file URL identity before retaining the existing candidate limit and checksum verification. Add an explicit batch exclusion choice for genuinely empty source pages, distinct from separate title-only approval.
+- Version 0.0.9.8 adds encoded PdfEmbed exact-file resolution, leaf-level sibling and nested-caption association, native MP3 attachment support, checksum verification for renamed mismatched image filenames, and the existing explicit administrator approval gate for structurally empty source pages. Synthetic offline fixtures cover the Northwestern California evidence patterns; live Omeka runtime verification remains outstanding.
+- Preserve allowlisted YouTube playback and playlist parameters in administrator diagnostics while continuing to omit arbitrary query strings and credentials. Regression tests separate preflight diagnostics, planned captions, and Omeka purifier behavior; Omeka integration verification requires the pinned local Omeka and HTML Purifier sources.
+
 ## 0.0.9.7 (release candidate)
 
 - Consolidate the tested PDF attachment, native Mapping-compatible map, provenance/checksum, archival filename, equivalent-media selection, caption, ordering, and security improvements on top of main.
